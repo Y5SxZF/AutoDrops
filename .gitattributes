@@ -1,0 +1,17 @@
+# Normalize line endings across platforms
+* text=auto
+
+# Shell, OpenWrt init scripts, Python, and YAML must use LF
+*.init text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Windows batch scripts must use CRLF
+*.bat text eol=crlf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.exe binary

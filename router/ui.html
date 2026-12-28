@@ -1,0 +1,976 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="dark" />
+<title>AutoDrops Router — OpenWrt 24/7 드롭스</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --surface: #121824;
+    --card: #171f2e;
+    --input: #0d131d;
+    --border: rgb(148 163 184 / 0.16);
+    --border-strong: rgb(148 163 184 / 0.30);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --emerald: #10b981;
+    --emerald-hi: #34d399;
+    --emerald-soft: rgb(16 185 129 / 0.14);
+    --emerald-bd: rgb(16 185 129 / 0.40);
+    --twitch: #9146ff;
+    --twitch-soft: rgb(145 70 255 / 0.16);
+    --twitch-bd: rgb(145 70 255 / 0.42);
+    --amber: #f59e0b;
+    --amber-soft: rgb(245 158 11 / 0.14);
+    --amber-bd: rgb(245 158 11 / 0.42);
+    --danger: #ef4444;
+    --danger-soft: rgb(239 68 68 / 0.14);
+    --danger-bd: rgb(239 68 68 / 0.40);
+    --scrollbar-thumb: #3b475c;
+    --scrollbar-track: #101622;
+    accent-color: var(--emerald);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    scrollbar-width: thin;
+  }
+  @supports not (scrollbar-color: auto) {
+    ::-webkit-scrollbar { width: 9px; height: 9px; }
+    ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 6px; }
+    ::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font-family: 'Pretendard Variable','Malgun Gothic','Segoe UI',system-ui,sans-serif; font-size: 14px; line-height: 1.5; }
+  body { background: radial-gradient(circle at 85% 0%, rgb(145 70 255 / 0.09), transparent 40%), radial-gradient(circle at 12% 100%, rgb(16 185 129 / 0.09), transparent 45%), var(--bg); }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  a { color: #93c5fd; }
+
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 18px 16px 40px; display: flex; flex-direction: column; gap: 16px; }
+  header.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-icon { width: 38px; height: 38px; border-radius: 11px; background: linear-gradient(135deg, var(--emerald), var(--twitch)); display: grid; place-items: center; font-weight: 900; color: #fff; font-size: 18px; }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 800; }
+  .brand p { margin: 0; font-size: 12px; color: var(--muted); }
+  .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: rgb(255 255 255 / 0.05); color: var(--muted); white-space: nowrap; }
+  .b-em { background: var(--emerald-soft); border-color: var(--emerald-bd); color: var(--emerald-hi); }
+  .b-am { background: var(--amber-soft); border-color: var(--amber-bd); color: #fcd34d; }
+  .b-tw { background: var(--twitch-soft); border-color: var(--twitch-bd); color: #d8b4fe; }
+  .b-dg { background: var(--danger-soft); border-color: var(--danger-bd); color: #fca5a5; }
+  .mono { font-variant-numeric: tabular-nums; }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 13px; border-radius: 9px; border: 1px solid var(--border); background: var(--card); font-size: 13px; font-weight: 600; text-decoration: none; }
+  .btn:hover:not(:disabled) { border-color: var(--border-strong); background: #1e293b; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .btn-primary { background: linear-gradient(135deg, #10b981, #059669); border-color: #34d399; color: #032218; font-weight: 800; }
+  .btn-twitch { background: var(--twitch); border-color: #a970ff; color: #fff; font-weight: 700; }
+  .btn-danger { background: var(--danger-soft); border-color: var(--danger-bd); color: #fca5a5; }
+  .btn-amber { background: var(--amber-soft); border-color: var(--amber-bd); color: #fcd34d; }
+  .btn-hero { padding: 12px 22px; font-size: 15px; border-radius: 12px; min-width: 190px; }
+
+  /* Tabs */
+  .tablist { display: flex; gap: 4px; border-bottom: 1px solid var(--border); overflow-x: auto; padding-inline: 2px; }
+  .tab-btn { position: relative; padding: 10px 16px; border: 0; background: transparent; color: var(--muted); font-weight: 700; font-size: 13px; white-space: nowrap; flex: none; }
+  .tab-btn[aria-selected="true"] { color: var(--emerald-hi); }
+  .tab-btn[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 0; border-block-end: 3px solid var(--emerald-hi); }
+  .panel-inner { padding-top: 14px; display: flex; flex-direction: column; gap: 14px; }
+
+  /* Cards */
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 16px 18px; }
+  .hero { background: linear-gradient(135deg, rgb(16 185 129 / 0.12), rgb(23 31 46 / 0.96) 48%, rgb(145 70 255 / 0.12)); border: 1px solid var(--emerald-bd); border-radius: 18px; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+  .hero h2 { margin: 6px 0 4px; font-size: 19px; font-weight: 800; }
+  .hero p { margin: 0; color: var(--muted); font-size: 13px; }
+  .tarkov { background: linear-gradient(120deg, rgb(245 158 11 / 0.14), var(--surface) 58%); border: 1px solid var(--amber-bd); border-radius: 16px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+  .tarkov-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+  .hb-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); display: inline-block; }
+  .dot.on { background: var(--emerald-hi); box-shadow: 0 0 0 4px rgb(16 185 129 / 0.22); }
+  .dot.am { background: var(--amber); }
+
+  .drop-box { background: rgb(11 14 20 / 0.65); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; align-items: center; gap: 12px; }
+  .thumb { width: 48px; height: 48px; border-radius: 9px; object-fit: cover; background: var(--card); border: 1px solid var(--border); flex: none; }
+  .boxart { width: 48px; height: 64px; border-radius: 7px; object-fit: cover; background: var(--bg); border: 1px solid var(--border); flex: none; }
+  .progress { width: 100%; height: 8px; border-radius: 999px; background: rgb(148 163 184 / 0.16); overflow: hidden; margin-top: 6px; }
+  .progress > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--emerald), #22d3ee); }
+  .progress.amber > i { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+
+  .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; }
+  .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .stat small { color: var(--muted); font-size: 12px; }
+  .stat strong { display: block; font-size: 21px; margin-top: 2px; }
+
+  .grid-camps { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .camp-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .camp-card.tarkov-c { border-color: var(--amber-bd); }
+  .camp-top { display: flex; gap: 10px; }
+  .camp-foot { display: flex; align-items: center; justify-content: space-between; padding-top: 8px; border-top: 1px solid var(--border); gap: 8px; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 11px; background: var(--card); border: 1px solid var(--border); }
+  .row.claimable { border-color: var(--emerald-bd); background: linear-gradient(90deg, rgb(16 185 129 / 0.14), var(--card) 60%); }
+  .stack { display: flex; flex-direction: column; gap: 8px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .input, .select { padding: 8px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--input); color: var(--text); }
+  .input { flex: 1; min-width: 180px; }
+  .pill { padding: 6px 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-size: 12px; font-weight: 600; }
+  .pill.active { background: var(--emerald-soft); border-color: var(--emerald-bd); color: var(--emerald-hi); }
+
+  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .setting-row:last-child { border-bottom: 0; }
+  .log-box { background: #080b10; border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; max-height: 290px; overflow-y: auto; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .log-line { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; padding: 2px 0; }
+  .l-info { color: #cbd5e1; } .l-success { color: var(--emerald-hi); } .l-warn { color: #fbbf24; } .l-error { color: #f87171; }
+  .empty { padding: 22px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 12px; }
+  .trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grow { min-width: 0; flex: 1; }
+
+  dialog:modal { overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: rgb(4 7 12 / 0.78); backdrop-filter: blur(5px); }
+  dialog.modal { width: min(620px, 94vw); max-height: 88vh; padding: 0; border: 1px solid var(--border-strong); border-radius: 18px; background: var(--surface); color: var(--text); }
+  dialog.modal[open] { display: flex; flex-direction: column; }
+  .m-head { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .m-body { padding: 16px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  .m-foot { padding: 12px 20px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .code-big { font-size: 32px; font-weight: 900; letter-spacing: 0.14em; text-align: center; padding: 14px; border-radius: 12px; background: #0a0e16; border: 1px solid var(--twitch-bd); color: #e9d5ff; }
+
+  .toast-wrap { position: fixed; right: 16px; bottom: 16px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, 90vw); pointer-events: none; }
+  .toast { pointer-events: auto; padding: 10px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; border: 1px solid var(--border-strong); background: #161f30; color: var(--text); box-shadow: 0 10px 28px rgb(0 0 0 / 0.45); }
+  .toast.ok { border-color: var(--emerald-bd); background: #0c2620; color: var(--emerald-hi); }
+  .toast.err { border-color: var(--danger-bd); background: #2a1216; color: #fca5a5; }
+  .toast.warn { border-color: var(--amber-bd); background: #2b200a; color: #fcd34d; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">A</div>
+      <div>
+        <h1>AutoDrops Router · OpenWrt</h1>
+        <p id="subInfo">OpenWrt 24/7 무중단 드롭스 서버 · PC 종료 후에도 작동</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="badge b-em" id="lanBadge">LAN 전용</span>
+      <span class="badge mono" id="sysBadge">RAM -- · Flash -- · 가동 --</span>
+      <span id="authHeaderSlot"></span>
+    </div>
+  </header>
+
+  <div role="tablist" aria-label="메인 탭" class="tablist">
+    <button type="button" role="tab" id="tab-dashboard" class="tab-btn" aria-selected="true" data-tab="dashboard">대시보드</button>
+    <button type="button" role="tab" id="tab-campaigns" class="tab-btn" aria-selected="false" data-tab="campaigns">캠페인 목록</button>
+    <button type="button" role="tab" id="tab-inventory" class="tab-btn" aria-selected="false" data-tab="inventory">인벤토리 &amp; 기록</button>
+    <button type="button" role="tab" id="tab-settings" class="tab-btn" aria-selected="false" data-tab="settings">설정 &amp; 로그</button>
+  </div>
+
+  <main>
+    <div role="tabpanel" id="panel-dashboard" aria-labelledby="tab-dashboard">
+      <div class="panel-inner" id="dashContent"></div>
+    </div>
+    <div role="tabpanel" id="panel-campaigns" aria-labelledby="tab-campaigns" hidden>
+      <div class="panel-inner">
+        <div class="toolbar">
+          <input type="search" id="campSearch" class="input" placeholder="게임명 또는 캠페인 검색 (Tarkov, Rust 등)..." />
+          <button type="button" class="pill active" data-filter="all">전체</button>
+          <button type="button" class="pill" data-filter="tarkov">타르코프</button>
+          <button type="button" class="pill" data-filter="free">무료 시청</button>
+          <button type="button" class="pill" data-filter="active">진행 중</button>
+        </div>
+        <div id="campsGrid" class="grid-camps"></div>
+      </div>
+    </div>
+    <div role="tabpanel" id="panel-inventory" aria-labelledby="tab-inventory" hidden>
+      <div class="panel-inner" id="invContent"></div>
+    </div>
+    <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden>
+      <div class="panel-inner">
+        <div class="card" id="setEngineCard">
+          <strong style="display:block;margin-bottom:8px;">라우터 엔진 설정</strong>
+          <div class="setting-row"><div><strong>공유기 재부팅 시 자동 시작</strong><div style="font-size:12px;color:var(--muted);">전원이 껐다 켜져도 저장된 토큰으로 자동 재개합니다.</div></div><input type="checkbox" id="optAutoStart" data-setting="autoStartOnBoot" /></div>
+          <div class="setting-row"><div><strong>자동 수령 (Auto-Claim)</strong><div style="font-size:12px;color:var(--muted);">달성 즉시 GQL로 자동 수령합니다.</div></div><input type="checkbox" id="optAutoClaim" data-setting="autoClaim" /></div>
+          <div class="setting-row"><div><strong>타르코프 자동 우선 활성화</strong><div style="font-size:12px;color:var(--muted);">새 타르코프 캠페인이 열리면 자동 파밍합니다.</div></div><input type="checkbox" id="optTarkovAuto" data-setting="tarkovWatchlistAutoStart" /></div>
+          <div class="setting-row"><div><strong>구독 전용 보상 숨기기</strong><div style="font-size:12px;color:var(--muted);">유료 구독 전용 보상을 목록에서 숨깁니다.</div></div><input type="checkbox" id="optHideSub" data-setting="hideSubOnlyDrops" /></div>
+          <div class="setting-row"><div><strong>동기화 주기</strong><div style="font-size:12px;color:var(--muted);">진행도와 수령 가능 상태 확인 주기</div></div>
+            <select class="select" id="optSyncInterval">
+              <option value="30">30초</option>
+              <option value="60">60초 (권장)</option>
+              <option value="120">120초</option>
+            </select>
+          </div>
+        </div>
+        <div class="card" id="setFilterCard">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><strong>스트리머 필터</strong><button type="button" class="btn btn-sm btn-primary" data-action="save-filters">저장</button></div>
+          <div class="stack">
+            <label style="display:flex;flex-direction:column;gap:4px;"><span style="font-size:12px;color:var(--muted);">선호 스트리머 (쉼표 구분)</span><input id="prefInput" class="input" autocomplete="off" /></label>
+            <label style="display:flex;flex-direction:column;gap:4px;"><span style="font-size:12px;color:var(--muted);">차단 스트리머 (쉼표 구분)</span><input id="blkInput" class="input" autocomplete="off" /></label>
+          </div>
+        </div>
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><strong>실시간 RAM 로그 (플래시 수명 보호)</strong><button type="button" class="btn btn-sm" data-action="clear-logs">비우기</button></div>
+          <div class="log-box" role="log" id="liveLogBox"><div style="color:var(--dim);">로그 없음</div></div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- Device Login Dialog -->
+<dialog id="loginDialog" class="modal" aria-labelledby="loginTitle" closedby="any">
+  <div class="m-head">
+    <div>
+      <h1 id="loginTitle" style="margin:0;font-size:18px;font-weight:800;">Twitch 기기 로그인 (TV 인증)</h1>
+      <div style="font-size:12px;color:var(--muted);margin-top:3px;">비밀번호를 공유기에 저장하지 않는 공식 OAuth 기기 인증 방식입니다.</div>
+    </div>
+    <form method="dialog"><button type="submit" class="btn btn-sm" aria-label="닫기">✕</button></form>
+  </div>
+  <div class="m-body" id="loginBody">
+    <div class="empty">인증 코드를 발급받는 중...</div>
+  </div>
+  <div class="m-foot">
+    <span id="loginStatusText" style="font-size:12px;color:var(--muted);">대기 중</span>
+    <form method="dialog"><button type="submit" class="btn">닫기</button></form>
+  </div>
+</dialog>
+
+<!-- Campaign Detail Dialog -->
+<dialog id="detailDialog" class="modal" aria-labelledby="detailTitle" closedby="any">
+  <div class="m-head">
+    <div>
+      <div id="detailGame" style="font-size:12px;font-weight:700;color:#fbbf24;"></div>
+      <h1 id="detailTitle" style="margin:0;font-size:18px;font-weight:800;"></h1>
+      <div id="detailDates" style="font-size:12px;color:var(--muted);margin-top:3px;"></div>
+    </div>
+    <form method="dialog"><button type="submit" class="btn btn-sm" aria-label="닫기">✕</button></form>
+  </div>
+  <div class="m-body" id="detailBody"></div>
+  <div class="m-foot" id="detailFoot"></div>
+</dialog>
+
+<div class="toast-wrap" id="toastWrap" role="status" aria-live="polite"></div>
+
+<script>
+const DEFAULT_SUB_INFO = 'OpenWrt 24/7 무중단 드롭스 서버 · PC 종료 후에도 작동';
+let STATE = null;
+let ACTIVE_TAB = 'dashboard';
+let CAMP_FILTER = 'all';
+let OPEN_CAMP_ID = null;
+let FILTERS_DIRTY = false;
+let LOGIN_FLOW_ACTIVE = false;
+let IN_FLIGHT = false;
+let LAST_RENDER = {};
+
+document.getElementById('lanBadge').textContent = window.location.host
+  ? `LAN 전용 · ${window.location.host}`
+  : 'LAN 전용';
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeHttpsUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === 'https:' ? u.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function imgTag(cls, rawUrl, styleAttr) {
+  const safe = safeHttpsUrl(rawUrl);
+  if (!safe) return `<div class="${cls}"${styleAttr ? ` style="${esc(styleAttr)}"` : ''}></div>`;
+  return `<img class="${cls}"${styleAttr ? ` style="${esc(styleAttr)}"` : ''} src="${esc(safe)}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
+}
+
+function setHtmlIfChanged(key, el, html, preserveScroll) {
+  if (!el || LAST_RENDER[key] === html) return;
+  const top = preserveScroll ? el.scrollTop : 0;
+  el.innerHTML = html;
+  LAST_RENDER[key] = html;
+  if (preserveScroll) el.scrollTop = top;
+}
+
+function showToast(message, kind = 'info') {
+  const wrap = document.getElementById('toastWrap');
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  wrap.appendChild(el);
+  setTimeout(() => { el.remove(); }, kind === 'err' ? 4500 : 2800);
+}
+
+async function copyText(text) {
+  if (!text) return;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      showToast('코드가 복사되었습니다.', 'ok');
+      return;
+    }
+  } catch {
+    // Fall through to legacy execCommand fallback on HTTP LAN
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  ta.style.top = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    const ok = document.execCommand('copy');
+    showToast(ok ? '코드가 복사되었습니다.' : '복사 실패 — 코드를 직접 선택해 주세요.', ok ? 'ok' : 'warn');
+  } catch {
+    showToast('복사 실패 — 코드를 직접 선택해 주세요.', 'warn');
+  } finally {
+    ta.remove();
+  }
+}
+
+function isTarkov(n) {
+  const s = String(n || '').toLowerCase();
+  return s === 'escape from tarkov' || s.startsWith('escape from tarkov:');
+}
+function isEnabled(c, st) {
+  if ((st.disabledCampaignIds || []).includes(c.id)) return false;
+  if ((st.enabledCampaignIds || []).includes(c.id)) return true;
+  if (st.tarkovWatchlistAutoStart && isTarkov(c.game.name)) return true;
+  return (st.enabledGameNames || []).some(g => g.toLowerCase() === c.game.name.toLowerCase());
+}
+function fmtUptime(sec) {
+  const s = Number(sec) || 0;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h >= 24 ? `${Math.floor(h / 24)}일 ${h % 24}시간` : `${h}시간 ${m}분`;
+}
+function fmtMb(v) {
+  return v != null && Number.isFinite(Number(v)) ? `${Number(v)}MB` : '--';
+}
+function fmtTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  return isNaN(d) ? '-' : d.toLocaleTimeString('ko-KR', { hour12: false });
+}
+function fmtDate(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  return isNaN(d) ? '-' : d.toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+function fmtRem(iso) {
+  if (!iso) return '기한 미정';
+  const diff = Date.parse(iso) - Date.now();
+  if (!isFinite(diff)) return '기한 미정';
+  if (diff <= 0) return '종료됨';
+  const m = Math.floor(diff / 60000);
+  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
+  return d > 0 ? `${d}일 ${h}시간 남음` : h > 0 ? `${h}시간 ${m % 60}분 남음` : `${m}분 남음`;
+}
+
+async function api(path, body) {
+  const opt = body === undefined
+    ? { method: 'GET', cache: 'no-store' }
+    : {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AutoDrops-CSRF': '1',
+        },
+        body: JSON.stringify(body),
+      };
+  const r = await fetch(path, opt);
+  let data = null;
+  try {
+    data = await r.json();
+  } catch {
+    data = null;
+  }
+  if (!r.ok) {
+    const msg = (data && (data.message || data.error)) || `HTTP ${r.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+async function runAction(fn, okMsg) {
+  try {
+    const res = await fn();
+    if (res && res.ok === false) {
+      showToast(res.message || '요청이 거부되었습니다.', 'err');
+      return res;
+    }
+    if (okMsg) showToast(okMsg, 'ok');
+    return res;
+  } catch (e) {
+    showToast(`오류: ${e.message || '요청 실패'}`, 'err');
+    return null;
+  }
+}
+
+function switchTab(id) {
+  ACTIVE_TAB = id;
+  for (const t of ['dashboard', 'campaigns', 'inventory', 'settings']) {
+    const btn = document.getElementById('tab-' + t);
+    const pan = document.getElementById('panel-' + t);
+    const sel = t === id;
+    btn.setAttribute('aria-selected', sel ? 'true' : 'false');
+    btn.tabIndex = sel ? 0 : -1;
+    pan.hidden = !sel;
+  }
+  renderAll();
+}
+
+function setCampFilter(f, el) {
+  CAMP_FILTER = f;
+  document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b === el));
+  renderCampaigns();
+}
+
+async function openDeviceLogin() {
+  const dlg = document.getElementById('loginDialog');
+  setHtmlIfChanged('loginBody', document.getElementById('loginBody'), '<div class="empty">Twitch 인증 코드를 발급받는 중...</div>', false);
+  document.getElementById('loginStatusText').textContent = '발급 중...';
+  if (!dlg.open) dlg.showModal();
+  const res = await runAction(() => api('/api/auth/device/start', {}));
+  if (res && res.ok && res.deviceAuth) {
+    LOGIN_FLOW_ACTIVE = res.deviceAuth.status === 'pending';
+    renderLoginModal(res.deviceAuth);
+  } else {
+    LOGIN_FLOW_ACTIVE = false;
+    const msg = (res && res.message) || '인증 코드 발급 실패';
+    setHtmlIfChanged('loginBody', document.getElementById('loginBody'), `<div class="empty">오류: ${esc(msg)}</div>`, false);
+    document.getElementById('loginStatusText').textContent = '오류';
+  }
+}
+
+async function cancelDeviceAuth() {
+  try {
+    await api('/api/auth/device/cancel', {});
+  } catch {
+    // Ignore cancel error when closing dialog
+  }
+}
+
+function renderLoginModal(da) {
+  const body = document.getElementById('loginBody');
+  const st = document.getElementById('loginStatusText');
+  if (da.status === 'success') {
+    LOGIN_FLOW_ACTIVE = false;
+    setHtmlIfChanged('loginBody', body, '<div class="empty" style="color:var(--emerald-hi);border-color:var(--emerald-bd);">✓ 로그인 완료! 이제 24시간 자동 드롭스를 시작할 수 있습니다.</div>', false);
+    st.textContent = '인증 완료';
+    return;
+  }
+  if (da.status === 'pending' && da.userCode) {
+    LOGIN_FLOW_ACTIVE = true;
+    const verifyUrl = safeHttpsUrl(da.verificationUri) || 'https://www.twitch.tv/activate';
+    const html = `
+      <div class="code-big mono">${esc(da.userCode)}</div>
+      <div style="text-align:center;color:var(--muted);font-size:13px;">
+        아래 버튼을 열어 위 8자리 코드를 입력하고 <strong>승인</strong>을 누르면 자동 로그인됩니다.
+      </div>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" data-action="copy-code" data-code="${esc(da.userCode)}">코드 복사</button>
+        <a class="btn btn-twitch" href="${esc(verifyUrl)}" target="_blank" rel="noopener noreferrer">twitch.tv/activate 열기 ↗</a>
+      </div>`;
+    setHtmlIfChanged('loginBody', body, html, false);
+    st.textContent = '승인 대기 중...';
+    return;
+  }
+  if (da.status === 'expired' || da.status === 'error') {
+    LOGIN_FLOW_ACTIVE = false;
+    const html = `<div class="empty">${esc(da.message || '인증 실패')}</div><div style="text-align:center;"><button type="button" class="btn btn-twitch" data-action="device-login">새 코드 발급</button></div>`;
+    setHtmlIfChanged('loginBody', body, html, false);
+    st.textContent = da.status === 'expired' ? '만료됨' : '오류';
+  }
+}
+
+function openDetail(campId) {
+  OPEN_CAMP_ID = campId;
+  const dlg = document.getElementById('detailDialog');
+  renderDetail();
+  if (!dlg.open) dlg.showModal();
+}
+
+function renderDetail() {
+  if (!STATE || !OPEN_CAMP_ID) return;
+  const c = STATE.campaigns.find(x => x.id === OPEN_CAMP_ID);
+  if (!c) return;
+  document.getElementById('detailGame').textContent = c.game.displayName;
+  document.getElementById('detailTitle').textContent = c.name;
+  document.getElementById('detailDates').textContent = `${fmtDate(c.startAt)} ~ ${fmtDate(c.endAt)}`;
+
+  const drops = (c.drops || []).filter(d => !(STATE.settings.hideSubOnlyDrops && d.isSubOnly));
+  const dropRows = drops.length === 0
+    ? '<div class="empty">상세 보상 정보 없음 (로그인 후 동기화하세요)</div>'
+    : drops.map(d => {
+        const pct = d.requiredMinutesWatched > 0 ? Math.min(100, Math.round(d.currentMinutesWatched / d.requiredMinutesWatched * 100)) : 0;
+        const img = (d.benefits && d.benefits[0] && d.benefits[0].imageUrl) || c.game.boxArtURL;
+        const badge = d.isSubOnly ? `<span class="badge b-tw">구독 ${Number(d.requiredSubs) || 0}회 전용</span>`
+          : d.isClaimed ? '<span class="badge b-em">수령 완료</span>'
+          : d.isClaimable ? '<span class="badge b-em">수령 가능!</span>'
+          : `<span class="badge mono">${Number(d.requiredMinutesWatched) || 0}분 시청</span>`;
+        const claimBtn = d.isClaimable && d.dropInstanceID
+          ? `<button type="button" class="btn btn-sm btn-primary" data-action="claim" data-id="${esc(d.dropInstanceID)}">지금 받기</button>` : '';
+        return `<div class="row ${d.isClaimable ? 'claimable' : ''}">
+          ${imgTag('thumb', img)}
+          <div class="grow">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><strong>${esc(d.name)}</strong>${badge}</div>
+            ${d.isWatchable ? `<div class="progress"><i style="width:${pct}%"></i></div><div class="mono" style="font-size:12px;color:var(--muted);margin-top:3px;">${Number(d.currentMinutesWatched) || 0} / ${Number(d.requiredMinutesWatched) || 0}분 (${pct}%)</div>` : ''}
+          </div>${claimBtn}</div>`;
+      }).join('');
+
+  const chInfo = c.allowIsEnabled && c.allowedChannels.length > 0
+    ? c.allowedChannels.map(ch => `<span class="badge">${esc(ch.displayName)}</span>`).join(' ')
+    : `<span style="color:var(--muted);font-size:12px;"><strong>${esc(c.game.displayName)}</strong> 카테고리의 모든 DropsEnabled 채널</span>`;
+
+  const bodyHtml = `
+    ${c.description ? `<p style="margin:0;color:#cbd5e1;font-size:13px;">${esc(c.description)}</p>` : ''}
+    <div><strong style="display:block;margin-bottom:6px;">보상 목록 (${drops.length}개)</strong><div class="stack">${dropRows}</div></div>
+    <div><strong style="display:block;margin-bottom:6px;">참여 가능 채널</strong><div style="display:flex;gap:5px;flex-wrap:wrap;">${chInfo}</div></div>`;
+  setHtmlIfChanged('detailBody', document.getElementById('detailBody'), bodyHtml, true);
+
+  const links = [];
+  const dUrl = safeHttpsUrl(c.detailsURL);
+  const aUrl = safeHttpsUrl(c.accountLinkURL);
+  if (dUrl) links.push(`<a class="btn btn-sm" href="${esc(dUrl)}" target="_blank" rel="noopener noreferrer">공식 안내 ↗</a>`);
+  if (aUrl) links.push(`<a class="btn btn-sm btn-amber" href="${esc(aUrl)}" target="_blank" rel="noopener noreferrer">계정 연동 ↗</a>`);
+  const footHtml = `<div style="display:flex;gap:6px;flex-wrap:wrap;">${links.join('')}</div><form method="dialog"><button type="submit" class="btn">닫기</button></form>`;
+  setHtmlIfChanged('detailFoot', document.getElementById('detailFoot'), footHtml, false);
+}
+
+async function doClaim(id) {
+  const res = await runAction(() => api('/api/claim', { dropInstanceID: id }), '보상을 수령했습니다.');
+  if (res) await refresh();
+}
+async function doStart() {
+  const res = await runAction(() => api('/api/start', {}), '24시간 자동 드롭스를 시작했습니다.');
+  if (res) await refresh();
+}
+async function doStop() {
+  const res = await runAction(() => api('/api/stop', {}), '자동 드롭스를 중지했습니다.');
+  if (res) await refresh();
+}
+async function doSync() {
+  const res = await runAction(() => api('/api/sync', {}), '동기화를 요청했습니다.');
+  if (res) await refresh();
+}
+async function doLogout() {
+  const res = await runAction(() => api('/api/auth/logout', {}), '로그아웃되었습니다.');
+  if (res) await refresh();
+}
+async function doPrioritizeTarkov() {
+  const res = await runAction(() => api('/api/tarkov/prioritize', {}), '타르코프 캠페인 우선 정렬을 적용했습니다.');
+  if (res) await refresh();
+}
+async function doToggleCamp(id, en) {
+  const res = await runAction(() => api('/api/campaign/toggle', { campaignId: id, enabled: en }));
+  if (res) await refresh();
+}
+async function doMoveCamp(id, dir, swapWithId) {
+  const payload = { campaignId: id, direction: dir };
+  if (swapWithId) payload.swapWithId = swapWithId;
+  const res = await runAction(() => api('/api/campaign/priority', payload));
+  if (res) await refresh();
+}
+async function saveSetting(patch) {
+  const res = await runAction(() => api('/api/settings', patch), '설정이 저장되었습니다.');
+  if (res) await refresh();
+}
+async function saveFilters() {
+  const pref = document.getElementById('prefInput').value.split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  const blk = document.getElementById('blkInput').value.split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  const res = await runAction(() => api('/api/settings', { preferredChannels: pref, blockedChannels: blk }), '필터가 저장되었습니다.');
+  if (res && res.ok !== false) {
+    FILTERS_DIRTY = false;
+    await refresh();
+  }
+}
+async function clearLogs() {
+  const res = await runAction(() => api('/api/logs/clear', {}), '로그를 비웠습니다.');
+  if (res) await refresh();
+}
+
+function renderHeader() {
+  const m = STATE.routerMetrics || {};
+  const sysBadge = document.getElementById('sysBadge');
+  sysBadge.textContent = `RAM 여유 ${fmtMb(m.memAvailMb)} · Flash 여유 ${fmtMb(m.overlayFreeMb)} · 가동 ${fmtUptime(m.uptimeSec || 0)}`;
+  sysBadge.classList.toggle('b-dg', m.overlayFreeMb != null && Number(m.overlayFreeMb) < 2);
+  const slot = document.getElementById('authHeaderSlot');
+  const html = STATE.isLoggedIn
+    ? `<span class="badge b-tw">@${esc(STATE.user?.login || 'connected')}</span>
+       <button type="button" class="btn btn-sm" data-action="sync">동기화</button>
+       <button type="button" class="btn btn-sm" data-action="logout">로그아웃</button>`
+    : `<button type="button" class="btn btn-sm btn-twitch" data-action="device-login">Twitch 로그인</button>`;
+  setHtmlIfChanged('authHeader', slot, html, false);
+}
+
+function renderDashboard() {
+  const { miner, campaigns, settings, tarkovLiveChannels, claimHistory, gameEventDrops } = STATE;
+  const activeCamp = campaigns.find(c => c.id === miner.currentCampaignId);
+  const activeDrop = activeCamp ? (activeCamp.drops || []).find(d => d.id === miner.currentDropId) : null;
+  const ch = miner.activeChannel;
+  const pct = activeDrop && activeDrop.requiredMinutesWatched > 0
+    ? Math.min(100, Math.round(activeDrop.currentMinutesWatched / activeDrop.requiredMinutesWatched * 100)) : 0;
+
+  const tCamps = campaigns.filter(c => isTarkov(c.game.name));
+  const tActive = tCamps.filter(c => c.status === 'ACTIVE');
+  const tLinked = tCamps.some(c => c.isAccountConnected);
+  const tFree = tActive.reduce((s, c) => s + (c.drops || []).filter(d => d.isWatchable).length, 0);
+  const tSub = tActive.reduce((s, c) => s + (c.drops || []).filter(d => d.isSubOnly).length, 0);
+  const claimableCount = campaigns.reduce((s, c) => s + (c.drops || []).filter(d => d.isClaimable).length, 0);
+  const enabledQueue = campaigns.filter(c => c.status === 'ACTIVE' && isEnabled(c, settings));
+
+  const mainBtn = !STATE.isLoggedIn
+    ? `<button type="button" class="btn btn-twitch btn-hero" data-action="device-login">Twitch 기기 로그인</button>`
+    : miner.running
+      ? `<button type="button" class="btn btn-danger btn-hero" data-action="stop">■ 자동 드롭스 중지</button>`
+      : `<button type="button" class="btn btn-primary btn-hero" data-action="start">▶ 24시간 자동 시작</button>`;
+
+  const dropBox = activeDrop && activeCamp ? `
+    <div class="drop-box">
+      ${imgTag('thumb', (activeDrop.benefits?.[0]?.imageUrl) || activeCamp.game.boxArtURL)}
+      <div class="grow">
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <strong>${esc(activeCamp.game.displayName)} — ${esc(activeDrop.name)}</strong>
+          <span class="mono" style="color:var(--emerald-hi);font-weight:800;">${pct}%</span>
+        </div>
+        <div class="progress"><i style="width:${pct}%"></i></div>
+        <div class="mono" style="font-size:12px;color:var(--muted);margin-top:4px;">${Number(activeDrop.currentMinutesWatched) || 0} / ${Number(activeDrop.requiredMinutesWatched) || 0}분 완료</div>
+      </div>
+      <button type="button" class="btn btn-sm" data-action="detail" data-id="${esc(activeCamp.id)}">상세</button>
+    </div>` : '';
+
+  const tList = tActive.map(c => `
+    <div class="row" style="background:rgb(11 14 20 / 0.5);">
+      ${imgTag('boxart', c.game.boxArtURL, 'width:36px;height:48px;')}
+      <div class="grow"><div class="trunc" style="font-weight:700;">${esc(c.name)}</div>
+        <div style="font-size:12px;color:var(--muted);">무료 ${(c.drops || []).filter(d => d.isWatchable).length}개 · 구독전용 ${(c.drops || []).filter(d => d.isSubOnly).length}개 · ${fmtRem(c.endAt)}</div></div>
+      <button type="button" class="btn btn-sm" data-action="detail" data-id="${esc(c.id)}">상세</button>
+    </div>`).join('');
+
+  const liveRows = (tarkovLiveChannels || []).slice(0, 6).map(s => `
+    <div class="row">
+      <span class="dot" style="background:#ef4444;"></span>
+      <div class="grow">
+        <div style="display:flex;justify-content:space-between;gap:8px;"><strong>${esc(s.displayName)}</strong><span class="mono" style="font-size:12px;color:var(--muted);">${(Number(s.viewersCount) || 0).toLocaleString()}명</span></div>
+        <div class="trunc" style="font-size:12px;color:var(--muted);">${esc(s.title)}</div>
+      </div>
+    </div>`).join('');
+
+  const html = `
+    <section class="hero">
+      <div class="hero-top">
+        <div class="grow">
+          <div class="hb-row">
+            <span class="badge ${miner.running ? 'b-em' : ''}">
+              <span class="dot ${miner.running ? (miner.phase === 'waiting_for_campaign' ? 'am' : 'on') : ''}"></span>
+              ${miner.running ? '24시간 파밍 가동 중' : '대기 중'}
+            </span>
+            ${miner.hlsStatus ? `<span class="badge mono">HLS HEAD ${esc(miner.hlsStatus)} (${fmtTime(miner.hlsHeartbeatAt)})</span>` : ''}
+            ${miner.beaconStatus ? `<span class="badge mono">Beacon ${esc(miner.beaconStatus)} (${fmtTime(miner.beaconHeartbeatAt)})</span>` : ''}
+          </div>
+          <h2>${ch ? `${esc(ch.displayName)} · ${esc(ch.gameName)}` : esc(miner.statusText)}</h2>
+          <p>${ch ? `${esc(ch.title)} · 시청자 ${(Number(ch.viewersCount) || 0).toLocaleString()}명 · 라우터 초저전력 스트림리스(HEAD) 모드` : '컴퓨터를 꺼도 OpenWrt 공유기가 대신 시청 신호(HLS HEAD + Beacon)를 보내고 보상을 자동 수령합니다.'}</p>
+        </div>
+        <div>${mainBtn}</div>
+      </div>
+      ${dropBox}
+    </section>
+
+    <section class="tarkov">
+      <div class="tarkov-head">
+        <div>
+          <strong style="color:#fde68a;font-size:15px;">Escape from Tarkov 드롭스</strong>
+          <div class="hb-row" style="margin-top:6px;">
+            ${STATE.isLoggedIn ? (tLinked ? '<span class="badge b-em">BSG 계정 연동됨</span>' : '<span class="badge b-dg">BSG 계정 연동 확인 필요</span>') : '<span class="badge">공개 미리보기 표시 중</span>'}
+            <span class="badge b-em mono">무료 보상 ${tFree}개</span>
+            ${tSub > 0 ? `<span class="badge b-tw mono">구독 전용 ${tSub}개 자동 제외</span>` : ''}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <a class="btn btn-sm" href="https://www.escapefromtarkov.com/profile" target="_blank" rel="noopener noreferrer">BSG 프로필 연동 ↗</a>
+          <button type="button" class="btn btn-sm btn-amber" data-action="prioritize-tarkov">타르코프만 우선 파밍</button>
+        </div>
+      </div>
+      ${tList ? `<div class="stack">${tList}</div>` : ''}
+    </section>
+
+    <div class="grid-stats">
+      <div class="stat"><small>활성 파밍 큐</small><strong class="mono">${enabledQueue.length}개</strong></div>
+      <div class="stat"><small>수령 대기</small><strong class="mono" style="color:${claimableCount > 0 ? 'var(--emerald-hi)' : ''}">${claimableCount}개</strong></div>
+      <div class="stat"><small>획득 기록</small><strong class="mono">${claimHistory.length + gameEventDrops.length}개</strong></div>
+      <div class="stat"><small>타르코프 Drops 방송</small><strong class="mono" style="color:#fbbf24;">${tarkovLiveChannels.length}개</strong></div>
+    </div>
+
+    <div class="card">
+      <strong style="display:block;margin-bottom:10px;">실시간 타르코프 DropsEnabled 방송 (TOP ${Math.min(6, tarkovLiveChannels.length)})</strong>
+      <div class="stack">${liveRows || '<div class="empty">방송 목록을 불러오는 중입니다.</div>'}</div>
+    </div>`;
+  setHtmlIfChanged('dash', document.getElementById('dashContent'), html, false);
+}
+
+function renderCampaigns() {
+  if (!STATE) return;
+  const q = (document.getElementById('campSearch')?.value || '').trim().toLowerCase();
+  const list = STATE.campaigns.filter(c => {
+    if (CAMP_FILTER === 'tarkov' && !isTarkov(c.game.name)) return false;
+    if (CAMP_FILTER === 'free' && !(c.drops || []).some(d => d.isWatchable)) return false;
+    if (CAMP_FILTER === 'active' && c.status !== 'ACTIVE') return false;
+    if (q && !`${c.game.name} ${c.game.displayName} ${c.name}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const grid = document.getElementById('campsGrid');
+  if (list.length === 0) {
+    setHtmlIfChanged('camps', grid, '<div class="empty" style="grid-column:1/-1;">조건에 맞는 캠페인이 없습니다.</div>', false);
+    return;
+  }
+  const html = list.map((c, idx) => {
+    const tk = isTarkov(c.game.name);
+    const en = isEnabled(c, STATE.settings);
+    const watchable = (c.drops || []).filter(d => d.isWatchable);
+    const done = watchable.filter(d => d.isClaimed).length;
+    const totalM = watchable.reduce((s, d) => s + (Number(d.requiredMinutesWatched) || 0), 0);
+    const curM = watchable.reduce((s, d) => s + Math.min(Number(d.currentMinutesWatched) || 0, Number(d.requiredMinutesWatched) || 0), 0);
+    const pct = totalM > 0 ? Math.round(curM / totalM * 100) : 0;
+    const prevId = idx > 0 ? list[idx - 1].id : '';
+    const nextId = idx < list.length - 1 ? list[idx + 1].id : '';
+    return `<article class="camp-card ${tk ? 'tarkov-c' : ''}">
+      <div class="camp-top">
+        ${imgTag('boxart', c.game.boxArtURL)}
+        <div class="grow">
+          <div style="font-size:12px;font-weight:700;color:${tk ? '#fbbf24' : 'var(--emerald-hi)'};">${esc(c.game.displayName)}${tk ? ' ★' : ''}</div>
+          <div class="trunc" style="font-size:15px;font-weight:700;" title="${esc(c.name)}">${esc(c.name)}</div>
+          <div class="hb-row" style="margin-top:4px;">
+            <span class="badge ${c.status === 'ACTIVE' ? 'b-em' : ''}">${c.status === 'ACTIVE' ? '진행 중' : esc(c.status)}</span>
+            ${STATE.isLoggedIn && !c.isPublicPreview ? (c.isAccountConnected ? '<span class="badge b-em">연동됨</span>' : '<span class="badge b-dg">미연동</span>') : ''}
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="mono" style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);">
+          <span>무료 보상 ${done}/${watchable.length}${totalM ? ` · ${pct}%` : ''}</span>
+          <span>${fmtRem(c.endAt)}</span>
+        </div>
+        <div class="progress ${tk ? 'amber' : ''}"><i style="width:${pct}%"></i></div>
+      </div>
+      <div class="camp-foot">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;">
+          <input type="checkbox" data-toggle-camp="${esc(c.id)}" ${en ? 'checked' : ''} />자동 파밍
+        </label>
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn btn-sm" ${idx === 0 ? 'disabled' : ''} data-action="move-camp" data-id="${esc(c.id)}" data-dir="up" data-swap="${esc(prevId)}">↑</button>
+          <button type="button" class="btn btn-sm" ${idx === list.length - 1 ? 'disabled' : ''} data-action="move-camp" data-id="${esc(c.id)}" data-dir="down" data-swap="${esc(nextId)}">↓</button>
+          <button type="button" class="btn btn-sm" data-action="detail" data-id="${esc(c.id)}">상세</button>
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+  setHtmlIfChanged('camps', grid, html, false);
+}
+
+function renderInventory() {
+  const claimable = [], watching = [];
+  for (const c of STATE.campaigns) {
+    for (const d of (c.drops || [])) {
+      if (STATE.settings.hideSubOnlyDrops && d.isSubOnly) continue;
+      if (d.isClaimable) claimable.push({ c, d });
+      else if (!d.isClaimed && d.isWatchable) watching.push({ c, d });
+    }
+  }
+  const cHtml = claimable.length ? `<div class="card"><strong style="display:block;margin-bottom:8px;color:var(--emerald-hi);">지금 수령 가능 (${claimable.length})</strong><div class="stack">${
+    claimable.map(({ c, d }) => `<div class="row claimable">
+      ${imgTag('thumb', d.benefits?.[0]?.imageUrl || c.game.boxArtURL)}
+      <div class="grow"><strong>${esc(c.game.displayName)} — ${esc(d.name)}</strong><div style="font-size:12px;color:var(--muted);">${esc(c.name)}</div></div>
+      <button type="button" class="btn btn-sm btn-primary" data-action="claim" data-id="${esc(d.dropInstanceID)}">지금 받기</button>
+    </div>`).join('')
+  }</div></div>` : '';
+
+  const wHtml = watching.map(({ c, d }) => {
+    const pct = d.requiredMinutesWatched > 0 ? Math.min(100, Math.round(d.currentMinutesWatched / d.requiredMinutesWatched * 100)) : 0;
+    return `<div class="row">
+      ${imgTag('thumb', d.benefits?.[0]?.imageUrl || c.game.boxArtURL)}
+      <div class="grow">
+        <div style="display:flex;justify-content:space-between;"><strong>${esc(c.game.displayName)} — ${esc(d.name)}</strong><span class="mono badge">${pct}%</span></div>
+        <div class="progress"><i style="width:${pct}%"></i></div>
+        <div class="mono" style="font-size:12px;color:var(--muted);margin-top:3px;">${Number(d.currentMinutesWatched) || 0} / ${Number(d.requiredMinutesWatched) || 0}분</div>
+      </div></div>`;
+  }).join('');
+
+  const ged = STATE.gameEventDrops || [];
+  const gedHtml = ged.map(g => `<div class="row">
+    ${imgTag('thumb', g.imageUrl)}
+    <div class="grow"><strong>${esc(g.gameName || 'Twitch')} — ${esc(g.name)}</strong><div style="font-size:12px;color:var(--muted);">총 ${Number(g.totalCount) || 1}개 지급</div></div>
+    <div style="text-align:right;"><span class="badge b-tw">인벤토리</span><div class="mono" style="font-size:11px;color:var(--muted);margin-top:3px;">${fmtDate(g.lastAwardedAt)}</div></div>
+  </div>`).join('');
+
+  const hHtml = (STATE.claimHistory || []).map(h => `<div class="row">
+    ${imgTag('thumb', h.imageUrl)}
+    <div class="grow"><strong>${esc(h.gameName)} — ${esc(h.dropName)}</strong><div style="font-size:12px;color:var(--muted);">${esc(h.campaignName)}</div></div>
+    <div style="text-align:right;"><span class="badge b-em">${h.source === 'auto' ? '자동 수령' : '수동 수령'}</span><div class="mono" style="font-size:11px;color:var(--muted);margin-top:3px;">${fmtDate(h.claimedAt)}</div></div>
+  </div>`).join('');
+
+  const html = `${cHtml}
+    <div class="card"><strong style="display:block;margin-bottom:8px;">진행 중 / 시청 대기 (${watching.length})</strong><div class="stack">${wHtml || '<div class="empty">진행 중인 무료 시청 드롭스가 없습니다.</div>'}</div></div>
+    <div class="card"><strong style="display:block;margin-bottom:8px;">AutoDrops 수령 기록 (${STATE.claimHistory.length})</strong><div class="stack">${hHtml || '<div class="empty">아직 수령 기록이 없습니다.</div>'}</div></div>
+    <div class="card"><strong style="display:block;margin-bottom:8px;">Twitch 게임 이벤트 드롭스 (${ged.length})</strong><div class="stack">${gedHtml || '<div class="empty">표시할 Twitch 이벤트 드롭스가 없습니다.</div>'}</div></div>`;
+  setHtmlIfChanged('inv', document.getElementById('invContent'), html, false);
+}
+
+function renderSettings() {
+  const st = STATE.settings;
+  const setChk = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.checked = Boolean(val);
+  };
+  setChk('optAutoStart', st.autoStartOnBoot);
+  setChk('optAutoClaim', st.autoClaim);
+  setChk('optTarkovAuto', st.tarkovWatchlistAutoStart);
+  setChk('optHideSub', st.hideSubOnlyDrops);
+
+  const sel = document.getElementById('optSyncInterval');
+  if (sel && document.activeElement !== sel) {
+    sel.value = String(st.syncIntervalSec || 60);
+  }
+
+  if (!FILTERS_DIRTY) {
+    const prefEl = document.getElementById('prefInput');
+    const blkEl = document.getElementById('blkInput');
+    if (prefEl && document.activeElement !== prefEl) prefEl.value = (st.preferredChannels || []).join(', ');
+    if (blkEl && document.activeElement !== blkEl) blkEl.value = (st.blockedChannels || []).join(', ');
+  }
+
+  const logLines = (STATE.logs || []).map(l => `<div class="log-line"><span class="mono" style="color:var(--dim);">${fmtTime(l.timestamp)}</span><span class="l-${esc(l.level)}">${esc(l.message)}</span></div>`).join('');
+  setHtmlIfChanged('logs', document.getElementById('liveLogBox'), logLines || '<div style="color:var(--dim);">로그 없음</div>', true);
+}
+
+function renderAll() {
+  if (!STATE) return;
+  renderHeader();
+  if (ACTIVE_TAB === 'dashboard') renderDashboard();
+  else if (ACTIVE_TAB === 'campaigns') renderCampaigns();
+  else if (ACTIVE_TAB === 'inventory') renderInventory();
+  else if (ACTIVE_TAB === 'settings') renderSettings();
+  if (document.getElementById('loginDialog').open && STATE.deviceAuth) {
+    renderLoginModal(STATE.deviceAuth);
+  }
+  if (document.getElementById('detailDialog').open && OPEN_CAMP_ID) {
+    renderDetail();
+  }
+}
+
+async function refresh() {
+  if (IN_FLIGHT) return;
+  IN_FLIGHT = true;
+  try {
+    STATE = await api('/api/state');
+    const sub = document.getElementById('subInfo');
+    if (sub && sub.textContent !== DEFAULT_SUB_INFO) sub.textContent = DEFAULT_SUB_INFO;
+    renderAll();
+  } catch (e) {
+    document.getElementById('subInfo').textContent = '라우터 연결 재시도 중...';
+  } finally {
+    IN_FLIGHT = false;
+  }
+}
+
+// Delegated click handler (zero inline event attributes)
+document.addEventListener('click', (e) => {
+  const tabBtn = e.target.closest('[data-tab]');
+  if (tabBtn) {
+    switchTab(tabBtn.dataset.tab);
+    return;
+  }
+  const fBtn = e.target.closest('[data-filter]');
+  if (fBtn) {
+    setCampFilter(fBtn.dataset.filter, fBtn);
+    return;
+  }
+  const actEl = e.target.closest('[data-action]');
+  if (!actEl) return;
+  const action = actEl.dataset.action;
+  if (action === 'device-login') openDeviceLogin();
+  else if (action === 'copy-code') copyText(actEl.dataset.code || '');
+  else if (action === 'sync') doSync();
+  else if (action === 'logout') doLogout();
+  else if (action === 'start') doStart();
+  else if (action === 'stop') doStop();
+  else if (action === 'prioritize-tarkov') doPrioritizeTarkov();
+  else if (action === 'detail') openDetail(actEl.dataset.id);
+  else if (action === 'claim') doClaim(actEl.dataset.id);
+  else if (action === 'move-camp') doMoveCamp(actEl.dataset.id, actEl.dataset.dir, actEl.dataset.swap || '');
+  else if (action === 'save-filters') saveFilters();
+  else if (action === 'clear-logs') clearLogs();
+});
+
+// Delegated change handler for checkboxes & select
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.matches('[data-toggle-camp]')) {
+    doToggleCamp(t.dataset.toggleCamp, t.checked);
+    return;
+  }
+  if (t.matches('[data-setting]')) {
+    saveSetting({ [t.dataset.setting]: Boolean(t.checked) });
+    return;
+  }
+  if (t.id === 'optSyncInterval') {
+    saveSetting({ syncIntervalSec: Number(t.value) });
+  }
+});
+
+// Delegated input handlers
+document.getElementById('campSearch').addEventListener('input', () => renderCampaigns());
+document.getElementById('prefInput').addEventListener('input', () => { FILTERS_DIRTY = true; });
+document.getElementById('blkInput').addEventListener('input', () => { FILTERS_DIRTY = true; });
+
+// Dialog close cleanup & light-dismiss fallback
+const loginDlg = document.getElementById('loginDialog');
+loginDlg.addEventListener('close', () => {
+  loginDlg.returnValue = '';
+  const shouldCancel = LOGIN_FLOW_ACTIVE || (STATE && STATE.deviceAuth && STATE.deviceAuth.status === 'pending');
+  LOGIN_FLOW_ACTIVE = false;
+  if (shouldCancel) {
+    cancelDeviceAuth();
+  }
+});
+const detailDlg = document.getElementById('detailDialog');
+detailDlg.addEventListener('close', () => {
+  detailDlg.returnValue = '';
+  OPEN_CAMP_ID = null;
+});
+
+for (const dlg of document.querySelectorAll('dialog.modal')) {
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    let downOut = false;
+    const out = (ev) => {
+      const r = dlg.getBoundingClientRect();
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    };
+    dlg.addEventListener('pointerdown', (ev) => { downOut = out(ev); });
+    dlg.addEventListener('pointerup', (ev) => { if (downOut && out(ev)) dlg.close(); });
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh();
+});
+
+refresh();
+setInterval(() => {
+  if (!document.hidden) refresh();
+}, 3000);
+</script>
+</body>
+</html>

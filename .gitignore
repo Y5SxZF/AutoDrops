@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs
+dist/
+dist-electron/
+release/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Environment & logs
+.env*
+*.log
+npm-debug.log*
+
+# Runtime user state & settings
+state.json
+settings.json
+history.json
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

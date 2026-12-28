@@ -1,0 +1,77 @@
+{
+  "name": "autodrops",
+  "version": "1.0.0",
+  "description": "Automated Twitch Drops farmer & auto-claimer for Windows (Electron) and 24/7 OpenWrt routers (Python stdlib), with Escape from Tarkov priority support.",
+  "main": "dist-electron/electron/main.js",
+  "author": "AutoDrops",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Y5SxZF/AutoDrops.git"
+  },
+  "homepage": "https://github.com/Y5SxZF/AutoDrops#readme",
+  "bugs": {
+    "url": "https://github.com/Y5SxZF/AutoDrops/issues"
+  },
+  "keywords": [
+    "twitch",
+    "twitch-drops",
+    "escape-from-tarkov",
+    "tarkov",
+    "electron",
+    "openwrt",
+    "router",
+    "drops-miner"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "icons": "node scripts/generate-icons.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "vitest run",
+    "test:router": "python -m unittest discover -s router -p \"test_*.py\"",
+    "build:renderer": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build": "npm run icons && npm run build:renderer && npm run build:electron",
+    "start": "electron .",
+    "dev": "node scripts/dev.mjs",
+    "dist": "npm run build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "com.autodrops.app",
+    "productName": "AutoDrops",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "assets/icon.ico",
+      "signExecutable": false
+    }
+  },
+  "dependencies": {
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.8.0",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}
