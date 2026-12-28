@@ -3,12 +3,13 @@ import type { AppSettings, AppSnapshot, AutoDropsAPI } from '../shared/types';
 
 const api: AutoDropsAPI = {
   getSnapshot: () => ipcRenderer.invoke('autodrops:getSnapshot'),
-  login: () => ipcRenderer.invoke('autodrops:login'),
+  startDeviceAuth: () => ipcRenderer.invoke('autodrops:startDeviceAuth'),
+  cancelDeviceAuth: () => ipcRenderer.invoke('autodrops:cancelDeviceAuth'),
+  loginWithToken: (token: string) => ipcRenderer.invoke('autodrops:loginWithToken', token),
   logout: () => ipcRenderer.invoke('autodrops:logout'),
   syncNow: () => ipcRenderer.invoke('autodrops:syncNow'),
   startMining: () => ipcRenderer.invoke('autodrops:startMining'),
   stopMining: () => ipcRenderer.invoke('autodrops:stopMining'),
-  togglePreview: (visible?: boolean) => ipcRenderer.invoke('autodrops:togglePreview', visible),
   claimDrop: (dropInstanceID: string) => ipcRenderer.invoke('autodrops:claimDrop', dropInstanceID),
   updateSettings: (partial: Partial<AppSettings>) =>
     ipcRenderer.invoke('autodrops:updateSettings', partial),

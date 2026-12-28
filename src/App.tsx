@@ -4,6 +4,7 @@ import type { AppSettings, AppSnapshot, DropCampaign } from '../shared/types';
 import { CampaignDetailDialog } from './components/CampaignDetailDialog';
 import { CampaignsView } from './components/CampaignsView';
 import { DashboardView } from './components/DashboardView';
+import { DeviceAuthDialog } from './components/DeviceAuthDialog';
 import { InventoryView } from './components/InventoryView';
 import { SettingsLogsView } from './components/SettingsLogsView';
 import { Sidebar, type NavTab } from './components/Sidebar';
@@ -21,6 +22,7 @@ export function App() {
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(
     null,
   );
+  const [loginDialogOpen, setLoginDialogOpen] = useState(false);
   const [claimingIds, setClaimingIds] = useState<Set<string>>(() => new Set());
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -225,17 +227,27 @@ export function App() {
       onErrorPrefix: '설정 저장 실패',
     });
 
+  const handleOpenLogin = () => {
+    setLoginDialogOpen(true);
+    void runAction(() => window.autoDrops.startDeviceAuth(), {
+      onErrorPrefix: '기기 로그인 시작 실패',
+    });
+  };
+
+  const handleCloseLogin = () => {
+    setLoginDialogOpen(false);
+    if (snapshot.deviceAuth.status === 'pending') {
+      void window.autoDrops.cancelDeviceAuth();
+    }
+  };
+
   return (
     <div className="app-shell">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         snapshot={snapshot}
-        onLogin={() =>
-          void runAction(() => window.autoDrops.login(), {
-            onErrorPrefix: '로그인 실패',
-          })
-        }
+        onLogin={handleOpenLogin}
         onLogout={() =>
           void runAction(() => window.autoDrops.logout(), {
             onErrorPrefix: '로그아웃 실패',
@@ -262,19 +274,10 @@ export function App() {
                 onErrorPrefix: '파밍 중지 실패',
               })
             }
-            onLogin={() =>
-              void runAction(() => window.autoDrops.login(), {
-                onErrorPrefix: '로그인 실패',
-              })
-            }
+            onLogin={handleOpenLogin}
             onSync={() =>
               void runAction(() => window.autoDrops.syncNow(), {
                 onErrorPrefix: '동기화 실패',
-              })
-            }
-            onTogglePreview={() =>
-              void runAction(() => window.autoDrops.togglePreview(), {
-                onErrorPrefix: '미리보기 전환 실패',
               })
             }
             onPrioritizeTarkov={() =>
@@ -336,6 +339,27 @@ export function App() {
         claimingIds={claimingIds}
         onClose={() => setSelectedCampaignId(null)}
         onClaimDrop={(instanceId) => void handleClaimDrop(instanceId)}
+        onOpenExternal={(url) =>
+          void runAction(() => window.autoDrops.openExternal(url), {
+            onErrorPrefix: '외부 링크 열기 실패',
+          })
+        }
+      />
+
+      <DeviceAuthDialog
+        open={loginDialogOpen}
+        deviceAuth={snapshot.deviceAuth}
+        onClose={handleCloseLogin}
+        onRetry={() =>
+          void runAction(() => window.autoDrops.startDeviceAuth(), {
+            onErrorPrefix: '기기 로그인 재시도 실패',
+          })
+        }
+        onLoginWithToken={(token) =>
+          runAction(() => window.autoDrops.loginWithToken(token), {
+            onErrorPrefix: '토큰 로그인 실패',
+          })
+        }
         onOpenExternal={(url) =>
           void runAction(() => window.autoDrops.openExternal(url), {
             onErrorPrefix: '외부 링크 열기 실패',

@@ -1,0 +1,176 @@
+package com.autodrops.android.network
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.net.URLDecoder
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+
+class TwitchHeadlessClientTest {
+    private lateinit var server: MockWebServer
+    private lateinit var client: TwitchHeadlessClient
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        client = TwitchHeadlessClient(
+            gqlUrl = server.url("/gql").toString(),
+            deviceUrl = server.url("/oauth2/device").toString(),
+            tokenUrl = server.url("/oauth2/token").toString(),
+            validateUrl = server.url("/oauth2/validate").toString(),
+            usherBaseUrl = server.url("/api/channel/hls").toString(),
+            wwwBaseUrl = server.url("/www").toString(),
+            defaultBeaconUrls = listOf(server.url("/beacon/track").toString()),
+        )
+    }
+
+    @After
+    fun tearDown() {
+        client.shutdown()
+        server.shutdown()
+    }
+
+    private fun RecordedRequest.normalizedMethodAndPath(): Pair<String, String> {
+        val parts = requestLine.trim().split(Regex("\\s+"))
+        return parts.getOrElse(0) { "" } to parts.getOrElse(1) { "" }
+    }
+
+    @Test
+    fun omitsAudioOnlyAndHeadsEvery160p30Segment() {
+        val seg1 = server.url("/seg-1.ts").toString()
+        val seg2 = server.url("/seg-2.ts").toString()
+        val seg3 = server.url("/seg-3.ts").toString()
+        val var160 = server.url("/160p30.m3u8").toString()
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"data":{"streamPlaybackAccessToken":{"value":"tokv","signature":"sigv"}}}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080
+                ${server.url("/1080p.m3u8")}
+                #EXT-X-STREAM-INF:BANDWIDTH=216000,RESOLUTION=284x160
+                $var160
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                "#EXTM3U\n#EXTINF:2.0,\n$seg1\n#EXTINF:2.0,\n$seg2\n#EXTINF:2.0,\n$seg3\n",
+            ),
+        )
+        repeat(3) { server.enqueue(MockResponse().setResponseCode(200)) }
+
+        val variant = client.fetchHlsVariantUrl("pestily", "my-token")
+        assertEquals(var160, variant)
+
+        val gqlReq = server.takeRequest()
+        assertEquals("OAuth my-token", gqlReq.getHeader("Authorization"))
+        val usherReq = server.takeRequest()
+        val (usherMethod, usherPath) = usherReq.normalizedMethodAndPath()
+        assertEquals("GET", usherMethod)
+        assertTrue(usherPath.startsWith("/api/channel/hls/pestily.m3u8"))
+        assertFalse(usherPath.contains("allow_audio_only"))
+
+        val hb = client.sendHlsHeadHeartbeat(variant!!)
+        assertTrue(hb.ok)
+        assertEquals(200, hb.status)
+        assertEquals(3, hb.okCount)
+        assertEquals(3, hb.totalCount)
+
+        server.takeRequest() // media playlist GET
+        val h1 = server.takeRequest().normalizedMethodAndPath()
+        val h2 = server.takeRequest().normalizedMethodAndPath()
+        val h3 = server.takeRequest().normalizedMethodAndPath()
+        assertEquals("HEAD" to "/seg-1.ts", h1)
+        assertEquals("HEAD" to "/seg-2.ts", h2)
+        assertEquals("HEAD" to "/seg-3.ts", h3)
+    }
+
+    @Test
+    fun sendsGzipSendSpadeEventsAndBeaconTrack() {
+        server.enqueue(MockResponse().setBody("""{"data":{"sendSpadeEvents":{"statusCode":204}}}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<html></html>"))
+        server.enqueue(MockResponse().setResponseCode(204))
+
+        val res = client.sendMinuteWatchedBeacon(
+            login = "Pestily",
+            streamId = "999",
+            broadcasterId = "123",
+            userId = "456",
+            gameName = "Escape from Tarkov",
+            gameId = "491931",
+            token = "tok123",
+        )
+        assertTrue(res.ok)
+        assertEquals("gql:204+beacon:204", res.label)
+
+        val gqlBody = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val b64 = gqlBody["variables"]!!.jsonObject["input"]!!.jsonObject["data"]!!.jsonPrimitive.content
+        val unzipped = GZIPInputStream(ByteArrayInputStream(Base64.getDecoder().decode(b64))).bufferedReader().readText()
+        val arr = json.parseToJsonElement(unzipped).jsonArray
+        val props = arr[0].jsonObject["properties"]!!.jsonObject
+        assertEquals("minute-watched", arr[0].jsonObject["event"]!!.jsonPrimitive.content)
+        assertEquals("pestily", props["channel"]!!.jsonPrimitive.content)
+        assertEquals("999", props["broadcast_id"]!!.jsonPrimitive.content)
+        assertEquals("123", props["channel_id"]!!.jsonPrimitive.content)
+        assertEquals("456", props["user_id"]!!.jsonPrimitive.content)
+
+        server.takeRequest() // www page check
+        val beaconBody = server.takeRequest().body.readUtf8()
+        val rawData = URLDecoder.decode(beaconBody.removePrefix("data="), "UTF-8")
+        val decoded = String(Base64.getDecoder().decode(rawData), Charsets.UTF_8)
+        assertTrue(decoded.contains("\"event\":\"minute-watched\""))
+    }
+
+    @Test
+    fun claimsViaPersistedQueryWithRawFallback() {
+        server.enqueue(MockResponse().setBody("""{"errors":[{"message":"PersistedQueryNotFound"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"data":{"claimDropRewards":{"status":"ELIGIBLE_FOR_ALL"}}}"""))
+
+        val res = client.claimDrop("tok", "inst-1")
+        assertTrue(res.ok)
+        val first = server.takeRequest().body.readUtf8()
+        assertTrue(first.contains(TwitchHeadlessClient.CLAIM_DROP_PERSISTED_HASH))
+        val second = server.takeRequest().body.readUtf8()
+        assertTrue(second.contains("claimDropRewards"))
+    }
+
+    @Test(expected = TwitchAuthException::class)
+    fun throwsTwitchAuthExceptionOnHttp401() {
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"Unauthorized"}"""))
+        client.fetchCurrentDropSession("expired", "123")
+    }
+
+    @Test
+    fun parsesDropCurrentSession() {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"data":{"currentUser":{"dropCurrentSession":{"dropID":"free-1","currentMinutesWatched":198,"channel":{"id":"123"}}}}}""",
+            ),
+        )
+        val sess = client.fetchCurrentDropSession("tok", "123")
+        assertNotNull(sess)
+        assertEquals("free-1", sess!!.dropID)
+        assertEquals(198, sess.currentMinutesWatched)
+    }
+}

@@ -19,7 +19,18 @@ npm-debug.log*
 state.json
 settings.json
 history.json
+auth.json
 *.tmp
+
+# Android build & signing outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.keystore
+*.jks
+*.apk
+*.aab
 
 # OS & editor files
 .DS_Store

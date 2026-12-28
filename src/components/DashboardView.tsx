@@ -2,8 +2,6 @@ import { useMemo } from 'react';
 import {
   Crosshair,
   ExternalLink,
-  Eye,
-  EyeOff,
   Play,
   RefreshCw,
   ShieldAlert,
@@ -27,7 +25,6 @@ interface DashboardViewProps {
   onStop: () => void;
   onLogin: () => void;
   onSync: () => void;
-  onTogglePreview: () => void;
   onPrioritizeTarkov: () => void;
   onSelectCampaign: (campaign: DropCampaign) => void;
   onOpenExternal: (url: string) => void;
@@ -39,7 +36,6 @@ export function DashboardView({
   onStop,
   onLogin,
   onSync,
-  onTogglePreview,
   onPrioritizeTarkov,
   onSelectCampaign,
   onOpenExternal,
@@ -116,7 +112,7 @@ export function DashboardView({
         <div>
           <h2 className="page-title">대시보드</h2>
           <p className="page-desc">
-            저화질 백그라운드 자동 시청 · 자동 수령 엔진 · 타르코프(Escape from Tarkov) 기본 우선 지원
+            초경량 무영상(Streamless) 자동 적립 · 영상 트래픽 0B · 타르코프(Escape from Tarkov) 기본 우선 지원
           </p>
         </div>
         <div className="hero-controls">
@@ -149,10 +145,16 @@ export function DashboardView({
               >
                 {miner.running ? '자동 파밍 가동 중' : '대기 상태'}
               </span>
+              <span className="badge badge-info">무영상 · 0B</span>
               {miner.watcher.active && (
-                <span className="badge badge-twitch">
-                  {miner.watcher.videoQuality ?? '160p30'} · 무음 백그라운드
-                </span>
+                <>
+                  <span className="badge badge-twitch mono">
+                    HLS {miner.watcher.hlsStatus ?? '대기'}
+                  </span>
+                  <span className="badge badge-emerald mono">
+                    Beacon {miner.watcher.beaconStatus ?? '대기'}
+                  </span>
+                </>
               )}
               {settings.autoClaim && (
                 <span className="badge badge-emerald">자동 수령 ON</span>
@@ -160,36 +162,29 @@ export function DashboardView({
             </div>
             <h3 className="hero-title">
               {miner.watcher.active && miner.watcher.channelDisplayName
-                ? `${miner.watcher.channelDisplayName} 시청 중 · ${miner.watcher.gameName ?? ''}`
+                ? `${miner.watcher.channelDisplayName} 적립 중 · ${miner.watcher.gameName ?? ''}`
                 : miner.running
                   ? miner.statusText
-                  : '클릭 한 번으로 트위치 드롭스를 자동 수령하세요'}
+                  : '영상 재생 없이 가볍게 트위치 드롭스를 자동 수령하세요'}
             </h3>
             <p className="hero-subtitle">
               {miner.watcher.active
                 ? `${miner.watcher.streamTitle ?? ''} · 시청자 ${formatViewers(miner.watcher.viewersCount)}`
-                : '저화질(160p)·창 음소거 백그라운드 창으로 Twitch 공식 시청 시간을 정확하게 적립하고 완료 즉시 자동 수령합니다.'}
+                : '공유기·안드로이드와 동일한 160p30 멀티청크 HLS HEAD + GQL sendSpadeEvents/Beacon 방식으로 영상 다운로드 없이 시청 시간을 적립합니다.'}
             </p>
           </div>
 
           <div className="hero-controls">
-            {miner.watcher.active && (
+            {miner.watcher.active && miner.watcher.channelLogin && (
               <button
                 type="button"
                 className="btn"
-                onClick={onTogglePreview}
+                onClick={() =>
+                  onOpenExternal(`https://www.twitch.tv/${miner.watcher.channelLogin}`)
+                }
               >
-                {miner.watcher.previewVisible ? (
-                  <>
-                    <EyeOff size={16} />
-                    <span>미리보기 숨기기</span>
-                  </>
-                ) : (
-                  <>
-                    <Eye size={16} />
-                    <span>시청 창 미리보기</span>
-                  </>
-                )}
+                <ExternalLink size={16} />
+                <span>브라우저에서 열기</span>
               </button>
             )}
 

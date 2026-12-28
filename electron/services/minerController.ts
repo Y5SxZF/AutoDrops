@@ -5,6 +5,7 @@ import type {
   AppSnapshot,
   ClaimedHistoryItem,
   ClaimResult,
+  DeviceAuthState,
   DropCampaign,
   GameEventDrop,
   LiveChannel,
@@ -13,24 +14,29 @@ import type {
   WatcherStatus,
 } from '../../shared/types';
 import {
+  applyClaimedOverrides,
   getClaimableDrops,
   isTarkovGame,
+  isWatchdogChannelValid,
   mergeCampaignSources,
-  normalizeGameName,
   prunePriorityOrder,
   rankEligibleChannels,
+  selectCampaignsNeedingDetails,
   selectNextTargetCampaign,
   sortCampaigns,
 } from './dropLogic';
-import { sanitizeSettingsPartial, StorageService } from './storage';
-import { StreamWatcherService } from './streamWatcher';
 import {
-  fetchChannelLiveAndCampaigns,
-  fetchGameDropsStreams,
-  fetchPublicTarkovPreview,
-  fetchUsersLiveStatus,
-} from './twitchGql';
-import { TwitchSyncService } from './twitchSync';
+  type PersistedAuth,
+  sanitizeSettingsPartial,
+  StorageService,
+  type TokenCipher,
+} from './storage';
+import { createEmptyWatcherStatus, StreamWatcherService } from './streamWatcher';
+import {
+  type DropSessionInfo,
+  TwitchAuthError,
+  TwitchHeadlessClient,
+} from './twitchHeadlessClient';
 
 type StateListener = (snapshot: AppSnapshot) => void;
 
@@ -39,29 +45,59 @@ const WAITING_RETRY_MS = 5 * 60_000;
 const PUBLIC_PREVIEW_THROTTLE_MS = 5 * 60_000;
 const CHANNEL_OFFLINE_COOLDOWN_MS = 10 * 60_000;
 const CHANNEL_STALL_COOLDOWN_MS = 15 * 60_000;
-const STALL_THRESHOLD_MS = 7 * 60_000;
-const CLAIM_BACKOFF_BASE_MS = 2 * 60_000;
-const CLAIM_BACKOFF_MAX_MS = 30 * 60_000;
+const STALL_THRESHOLD_MS = 6 * 60_000;
+const STALL_CYCLES_THRESHOLD = 5;
+const TOKEN_REFRESH_MARGIN_SEC = 300;
+const CLAIM_BACKOFF_BASE_MS = 60_000;
+const CLAIM_BACKOFF_MAX_MS = 60 * 60_000;
+const MAX_CLAIM_RETRIES = 5;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createIdleDeviceAuth(): DeviceAuthState {
+  return {
+    status: 'idle',
+    userCode: null,
+    verificationUri: null,
+    expiresAt: null,
+    message: '',
+  };
+}
 
 export class MinerController {
   private readonly storage: StorageService;
-  private readonly syncService: TwitchSyncService;
+  private readonly client: TwitchHeadlessClient;
   private readonly watcher: StreamWatcherService;
   private readonly onStateUpdate: StateListener;
   private readonly onTrayUpdate: (tooltip: string, isMining: boolean) => void;
 
   private settings: AppSettings;
   private claimHistory: ClaimedHistoryItem[];
+  private accessToken: string | null = null;
+  private refreshToken: string | null = null;
+  private tokenExpiresAt: number | null = null; // epoch seconds
   private user: TwitchUser | null = null;
-  private isLoggedIn = false;
+  private deviceAuth: DeviceAuthState = createIdleDeviceAuth();
+  private devicePollToken = 0;
+
   private isSyncing = false;
   private campaigns: DropCampaign[] = [];
+  private dashboardCampaignsRaw: any[] = [];
+  private inventoryInProgressRaw: any[] = [];
+  private detailCampaignsRaw = new Map<string, any>();
   private publicTarkovCampaignsRaw: any[] = [];
+  private claimedDropIds = new Set<string>();
+  private claimedInstanceIds = new Set<string>();
   private tarkovLiveChannels: LiveChannel[] = [];
   private gameEventDrops: GameEventDrop[] = [];
   private logs: ActivityLogEntry[] = [];
   private failedCooldowns = new Map<string, number>();
-  private claimBackoff = new Map<string, { attempts: number; retryAfter: number }>();
+  private claimBackoff = new Map<
+    string,
+    { attempts: number; retryAfter: number; permanent?: boolean }
+  >();
 
   private miner: MinerState = {
     running: false,
@@ -69,18 +105,7 @@ export class MinerController {
     statusText: '대기 중 — 자동 드롭스 시작 버튼을 눌러 주세요.',
     currentCampaignId: null,
     currentDropId: null,
-    watcher: {
-      active: false,
-      channelLogin: null,
-      channelDisplayName: null,
-      streamTitle: null,
-      viewersCount: 0,
-      gameName: null,
-      previewVisible: false,
-      videoPlaying: false,
-      videoQuality: null,
-      startedAt: null,
-    },
+    watcher: createEmptyWatcherStatus(),
     lastSyncAt: null,
     nextSyncAt: null,
     stalledCycles: 0,
@@ -94,40 +119,51 @@ export class MinerController {
   private lastDropProgressKey: string | null = null;
   private lastDropMinutes = -1;
   private lastDropProgressAt = 0;
-  private consecutiveUnhealthyTicks = 0;
   private runToken = 0;
   private decisionLock: Promise<unknown> = Promise.resolve();
+  private refreshLock: Promise<unknown> = Promise.resolve();
   private emitTimer: NodeJS.Timeout | null = null;
+  private isDestroyed = false;
 
   constructor(
     userDataPath: string,
     onStateUpdate: StateListener,
     onTrayUpdate: (tooltip: string, isMining: boolean) => void,
+    tokenCipher?: TokenCipher,
   ) {
-    this.storage = new StorageService(userDataPath);
+    this.storage = new StorageService(userDataPath, tokenCipher);
     this.settings = this.storage.loadSettings();
     this.claimHistory = this.storage.loadHistory();
+    const persistedAuth = this.storage.loadAuth();
+    this.accessToken = persistedAuth.accessToken;
+    this.refreshToken = persistedAuth.refreshToken;
+    this.tokenExpiresAt = persistedAuth.tokenExpiresAt;
+    this.user = persistedAuth.user;
+
+    for (const h of this.claimHistory) {
+      if (h.dropId) {
+        this.claimedDropIds.add(h.campaignId ? `${h.campaignId}:${h.dropId}` : h.dropId);
+      }
+    }
+
     this.onStateUpdate = onStateUpdate;
     this.onTrayUpdate = onTrayUpdate;
 
-    this.syncService = new TwitchSyncService((level, msg) => this.addLog(level, msg));
-    this.syncService.markDropsClaimed(
-      this.claimHistory.map((h) => ({ campaignId: h.campaignId, dropId: h.dropId })),
-    );
-
-    this.watcher = new StreamWatcherService(
-      (wStatus: WatcherStatus) => {
+    this.client = new TwitchHeadlessClient();
+    this.watcher = new StreamWatcherService(this.client, {
+      getToken: () => this.accessToken,
+      getUserId: () => this.user?.id ?? null,
+      ensureFreshToken: (force, failedToken) =>
+        this.refreshTokenIfNeeded(force, failedToken ?? null),
+      onStatusChange: (wStatus: WatcherStatus) => {
         this.miner.watcher = wStatus;
         this.scheduleEmit();
       },
-      (reason: string) => {
-        this.addLog('warn', `시청 렌더러가 예기치 않게 종료되어 복구합니다 (${reason}).`);
-        this.consecutiveUnhealthyTicks = 0;
-        if (this.miner.running) {
-          void this.runMiningDecision(false, this.runToken);
-        }
+      onSessionProgress: (session, channel) => {
+        this.handleSessionProgress(session, channel);
       },
-    );
+      onLog: (level, msg) => this.addLog(level, msg),
+    });
   }
 
   getSettings(): AppSettings {
@@ -136,9 +172,10 @@ export class MinerController {
 
   getSnapshot(): AppSnapshot {
     return {
-      user: this.user,
-      isLoggedIn: this.isLoggedIn,
+      user: this.user ? { ...this.user } : null,
+      isLoggedIn: Boolean(this.accessToken),
       isSyncing: this.isSyncing,
+      deviceAuth: { ...this.deviceAuth },
       campaigns: this.campaigns,
       gameEventDrops: this.gameEventDrops,
       claimHistory: this.claimHistory,
@@ -152,8 +189,33 @@ export class MinerController {
     };
   }
 
+  private persistAuth(): void {
+    const auth: PersistedAuth = {
+      accessToken: this.accessToken,
+      refreshToken: this.refreshToken,
+      tokenExpiresAt: this.tokenExpiresAt,
+      user: this.user,
+    };
+    this.storage.saveAuth(auth);
+  }
+
+  private rebuildCampaigns(): void {
+    const merged = mergeCampaignSources(
+      this.dashboardCampaignsRaw,
+      this.inventoryInProgressRaw,
+      Array.from(this.detailCampaignsRaw.values()),
+      this.publicTarkovCampaignsRaw,
+      this.settings.campaignPriorityOrder,
+    );
+    this.campaigns = applyClaimedOverrides(
+      merged,
+      this.claimedDropIds,
+      this.claimedInstanceIds,
+    );
+  }
+
   private isRunActive(token: number): boolean {
-    return this.miner.running && token === this.runToken;
+    return !this.isDestroyed && this.miner.running && token === this.runToken;
   }
 
   private pruneFailedCooldowns(nowMs = Date.now()): void {
@@ -165,9 +227,10 @@ export class MinerController {
   }
 
   private scheduleEmit(): void {
-    if (this.emitTimer) return;
+    if (this.emitTimer || this.isDestroyed) return;
     this.emitTimer = setTimeout(() => {
       this.emitTimer = null;
+      if (this.isDestroyed) return;
       this.onStateUpdate(this.getSnapshot());
       this.updateTrayStatus();
     }, 60);
@@ -182,7 +245,7 @@ export class MinerController {
     if (ch && this.miner.phase === 'watching') {
       const progressText = this.getActiveProgressSummary();
       this.onTrayUpdate(
-        `AutoDrops — ${ch} 시청 중${progressText ? ` (${progressText})` : ''}`,
+        `AutoDrops — ${ch} 무영상 적립 중${progressText ? ` (${progressText})` : ''}`,
         true,
       );
       return;
@@ -214,25 +277,32 @@ export class MinerController {
   }
 
   async initialize(): Promise<void> {
-    this.addLog('info', 'AutoDrops 엔진이 시작되었습니다. (Escape from Tarkov 기본 우선 지원)');
+    this.addLog(
+      'info',
+      'AutoDrops 초경량 무영상(Streamless) 엔진이 시작되었습니다. (타르코프 기본 우선 지원)',
+    );
     await this.refreshPublicTarkovPreview();
 
-    try {
-      const loggedIn = await this.syncService.hasAuthCookie();
-      this.isLoggedIn = loggedIn;
-      this.user = this.syncService.getCurrentUser();
-      this.scheduleEmit();
+    if (!this.accessToken) {
+      this.addLog(
+        'info',
+        'Twitch TV 기기 로그인을 완료하면 진행도 추적·자동 적립·자동 수령이 활성화됩니다.',
+      );
+      return;
+    }
 
-      if (loggedIn) {
+    try {
+      const valid = await this.ensureValidToken();
+      if (valid) {
         this.addLog(
           'success',
-          `기존 Twitch 로그인 세션을 확인했습니다 (${this.user?.displayName ?? '연결됨'}).`,
+          `저장된 Twitch 세션을 확인했습니다 (${this.user?.displayName ?? '연결됨'}).`,
         );
-        await this.syncNow();
+        await this.syncNow(false, true);
       } else {
         this.addLog(
-          'info',
-          'Twitch 계정에 로그인하면 진행도 추적·자동 시청·자동 수령이 활성화됩니다.',
+          'warn',
+          '저장된 Twitch 토큰이 만료되었습니다. 다시 기기 로그인을 진행해 주세요.',
         );
       }
     } catch (err) {
@@ -240,97 +310,292 @@ export class MinerController {
     }
   }
 
+  private async ensureValidToken(): Promise<boolean> {
+    if (!this.accessToken) return false;
+    const token = this.accessToken;
+    const info = await this.client.validateToken(token);
+    if (info) {
+      let changed = false;
+      const expIn = Number(info.expires_in ?? 0);
+      if (expIn > 0) {
+        this.tokenExpiresAt = Date.now() / 1000 + expIn;
+        changed = true;
+      }
+      if (!this.user && info.user_id && info.login) {
+        this.user = {
+          id: String(info.user_id),
+          login: String(info.login),
+          displayName: String(info.login),
+          avatarUrl: '',
+        };
+        changed = true;
+      }
+      if (changed) this.persistAuth();
+      if (expIn > 0 && expIn <= TOKEN_REFRESH_MARGIN_SEC && this.refreshToken) {
+        return this.refreshTokenIfNeeded(true, token);
+      }
+      return true;
+    }
+    return this.refreshTokenIfNeeded(true, token);
+  }
+
+  private refreshTokenIfNeeded(
+    force = false,
+    failedToken: string | null = null,
+  ): Promise<boolean> {
+    const next = this.refreshLock.then(async () => {
+      if (!this.accessToken) return false;
+      if (force && failedToken && this.accessToken !== failedToken) {
+        return true;
+      }
+      if (!force) {
+        if (
+          this.tokenExpiresAt === null ||
+          Date.now() / 1000 < this.tokenExpiresAt - TOKEN_REFRESH_MARGIN_SEC
+        ) {
+          return true;
+        }
+      }
+      if (!this.refreshToken) return false;
+      try {
+        const refreshed = await this.client.refreshOAuthToken(this.refreshToken);
+        if (refreshed?.access_token) {
+          this.accessToken = String(refreshed.access_token);
+          if (refreshed.refresh_token) {
+            this.refreshToken = String(refreshed.refresh_token);
+          }
+          const expIn = Number(refreshed.expires_in ?? 0);
+          this.tokenExpiresAt = expIn > 0 ? Date.now() / 1000 + Math.max(60, expIn) : null;
+          this.persistAuth();
+          this.addLog('info', 'Twitch OAuth 토큰을 자동 갱신했습니다.');
+          return true;
+        }
+        this.addLog('warn', 'Twitch OAuth 토큰 갱신이 거부되었습니다. 다시 로그인해 주세요.');
+        return false;
+      } catch (err) {
+        this.addLog('warn', `OAuth 토큰 갱신 일시 오류 (다음 주기 재시도): ${String(err)}`);
+        return false;
+      }
+    });
+    this.refreshLock = next.catch(() => undefined);
+    return next;
+  }
+
   async refreshPublicTarkovPreview(): Promise<{ campaignsCount: number; streamsCount: number }> {
     try {
-      const preview = await fetchPublicTarkovPreview();
+      const preview = await this.client.fetchPublicTarkovPreview();
       this.lastPublicPreviewAt = Date.now();
       this.tarkovLiveChannels = preview.streams;
-      this.publicTarkovCampaignsRaw = preview.campaigns.map((c) => ({
-        id: c.id,
-        name: c.name,
-        status: c.status,
-        startAt: c.startAt,
-        endAt: c.endAt,
-        detailsURL: c.detailsURL,
-        accountLinkURL: c.accountLinkURL,
-        game: c.game,
-        allow: {
-          isEnabled: c.allowIsEnabled,
-          channels: c.allowedChannels.map((ch) => ({
-            id: ch.id,
-            name: ch.login,
-            displayName: ch.displayName,
-          })),
-        },
-        timeBasedDrops: c.drops.map((d) => ({
-          id: d.id,
-          name: d.name,
-          startAt: d.startAt,
-          endAt: d.endAt,
-          requiredMinutesWatched: d.requiredMinutesWatched,
-          requiredSubs: d.requiredSubs,
-          preconditionDrops: d.preconditionDropIds.map((id) => ({ id })),
-          benefitEdges: d.benefits.map((b) => ({
-            benefit: { id: b.id, name: b.name, imageAssetURL: b.imageUrl },
-          })),
-        })),
-      }));
+      this.publicTarkovCampaignsRaw = preview.rawCampaigns;
+      this.rebuildCampaigns();
 
-      if (!this.isLoggedIn) {
-        this.campaigns = mergeCampaignSources(
-          [],
-          [],
-          [],
-          this.publicTarkovCampaignsRaw,
-          this.settings.campaignPriorityOrder,
-        );
-      }
-
-      if (preview.campaigns.length > 0) {
+      if (preview.rawCampaigns.length > 0 || preview.streams.length > 0) {
         this.addLog(
           'info',
-          `실시간 타르코프 드롭스 ${preview.campaigns.length}개 캠페인 / Drops 활성 채널 ${preview.streams.length}개 감지됨`,
+          `실시간 타르코프 공개 조회: 캠페인 항목 ${preview.rawCampaigns.length}개 / Drops 활성 채널 ${preview.streams.length}개`,
         );
       }
       this.scheduleEmit();
-      return { campaignsCount: preview.campaigns.length, streamsCount: preview.streams.length };
+      return {
+        campaignsCount: preview.rawCampaigns.length,
+        streamsCount: preview.streams.length,
+      };
     } catch (err) {
       this.addLog('warn', `타르코프 공개 드롭스 조회 실패: ${String(err)}`);
       return { campaignsCount: 0, streamsCount: 0 };
     }
   }
 
-  async login(): Promise<{ ok: boolean; message?: string }> {
-    const result = await this.syncService.openLoginWindow();
-    if (result.ok) {
-      this.isLoggedIn = true;
-      this.user = this.syncService.getCurrentUser();
+  async startDeviceAuth(): Promise<DeviceAuthState> {
+    try {
+      const info = await this.client.startDeviceAuth();
+      const pollId = ++this.devicePollToken;
+      this.deviceAuth = {
+        status: 'pending',
+        userCode: info.userCode,
+        verificationUri: info.verificationUri,
+        expiresAt: Math.floor(info.expiresAtMs / 1000),
+        message: 'twitch.tv/activate 에서 위 코드를 입력하고 승인해 주세요.',
+      };
+      this.addLog('info', `Twitch 기기 로그인 코드 발급: ${info.userCode}`);
       this.scheduleEmit();
-      await this.syncNow();
+      void this.pollDeviceAuthLoop(info.deviceCode, info.intervalSec, info.expiresAtMs, pollId);
+      return { ...this.deviceAuth };
+    } catch (err) {
+      this.deviceAuth = {
+        status: 'error',
+        userCode: null,
+        verificationUri: null,
+        expiresAt: null,
+        message: String(err instanceof Error ? err.message : err),
+      };
+      this.addLog('error', `Twitch 기기 로그인 시작 실패: ${this.deviceAuth.message}`);
+      this.scheduleEmit();
+      return { ...this.deviceAuth };
     }
-    return result;
   }
 
-  async logout(): Promise<{ ok: boolean }> {
-    await this.stopMining();
-    await this.syncService.logout();
-    this.isLoggedIn = false;
-    this.user = null;
-    this.gameEventDrops = [];
-    this.claimBackoff.clear();
-    this.failedCooldowns.clear();
-    this.campaigns = mergeCampaignSources(
-      [],
-      [],
-      [],
-      this.publicTarkovCampaignsRaw,
-      this.settings.campaignPriorityOrder,
-    );
+  cancelDeviceAuth(): { ok: boolean } {
+    this.devicePollToken += 1;
+    this.deviceAuth = createIdleDeviceAuth();
     this.scheduleEmit();
     return { ok: true };
   }
 
-  async syncNow(quick = false): Promise<{ ok: boolean; message?: string }> {
+  private async pollDeviceAuthLoop(
+    deviceCode: string,
+    intervalSec: number,
+    expiresAtMs: number,
+    pollId: number,
+  ): Promise<void> {
+    let waitSec = intervalSec;
+    while (!this.isDestroyed && pollId === this.devicePollToken) {
+      if (Date.now() >= expiresAtMs) {
+        if (pollId === this.devicePollToken) {
+          this.deviceAuth = {
+            ...this.deviceAuth,
+            status: 'expired',
+            message: '코드 유효 시간이 만료되었습니다. 다시 시도해 주세요.',
+          };
+          this.addLog('warn', 'Twitch 기기 로그인 코드가 만료되었습니다.');
+          this.scheduleEmit();
+        }
+        return;
+      }
+
+      await sleep(waitSec * 1000);
+      if (this.isDestroyed || pollId !== this.devicePollToken) return;
+
+      try {
+        const res = await this.client.pollDeviceAuth(deviceCode);
+        if (this.isDestroyed || pollId !== this.devicePollToken) return;
+
+        if (res === 'pending') continue;
+        if (res === 'slow_down') {
+          waitSec += 2;
+          continue;
+        }
+        if (res === 'expired') {
+          this.deviceAuth = {
+            ...this.deviceAuth,
+            status: 'expired',
+            message: '코드가 만료되었습니다. 다시 시도해 주세요.',
+          };
+          this.scheduleEmit();
+          return;
+        }
+        if (res.access_token) {
+          await this.completeLogin(
+            String(res.access_token),
+            res.refresh_token ? String(res.refresh_token) : null,
+            undefined,
+            res.expires_in,
+          );
+          return;
+        }
+      } catch (err) {
+        if (pollId === this.devicePollToken) {
+          this.deviceAuth = {
+            ...this.deviceAuth,
+            status: 'error',
+            message: String(err instanceof Error ? err.message : err),
+          };
+          this.addLog('error', `기기 로그인 확인 실패: ${this.deviceAuth.message}`);
+          this.scheduleEmit();
+        }
+        return;
+      }
+    }
+  }
+
+  async loginWithToken(rawToken: string): Promise<{ ok: boolean; message?: string }> {
+    let clean = rawToken.trim();
+    if (clean.toLowerCase().startsWith('oauth ')) {
+      clean = clean.slice(6).trim();
+    }
+    if (!clean) {
+      return { ok: false, message: '토큰이 비어 있습니다.' };
+    }
+    try {
+      const info = await this.client.validateToken(clean);
+      if (!info) {
+        return { ok: false, message: '유효하지 않은 Twitch OAuth 토큰입니다.' };
+      }
+      this.devicePollToken += 1;
+      await this.completeLogin(clean, null, info, info.expires_in);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: `토큰 검증 오류: ${String(err)}` };
+    }
+  }
+
+  private async completeLogin(
+    accessToken: string,
+    refreshToken: string | null,
+    validatedInfo?: { user_id?: string; login?: string; expires_in?: number },
+    expiresIn?: number,
+  ): Promise<void> {
+    let info = validatedInfo;
+    if (!info) {
+      try {
+        info = (await this.client.validateToken(accessToken)) ?? undefined;
+      } catch {
+        info = undefined;
+      }
+    }
+
+    const user: TwitchUser | null =
+      info?.user_id && info?.login
+        ? {
+            id: String(info.user_id),
+            login: String(info.login),
+            displayName: String(info.login),
+            avatarUrl: '',
+          }
+        : null;
+    const expSec = Number(expiresIn ?? info?.expires_in ?? 0);
+
+    this.accessToken = accessToken;
+    this.refreshToken = refreshToken;
+    this.tokenExpiresAt = expSec > 0 ? Date.now() / 1000 + expSec : null;
+    this.user = user;
+    this.deviceAuth = {
+      status: 'success',
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+      message: '로그인 완료!',
+    };
+    this.persistAuth();
+    this.addLog('success', `Twitch 계정 로그인 완료: ${user?.login ?? 'connected'}`);
+    this.scheduleEmit();
+    await this.syncNow(false, true);
+  }
+
+  async logout(): Promise<{ ok: boolean }> {
+    await this.stopMining();
+    this.cancelDeviceAuth();
+    this.accessToken = null;
+    this.refreshToken = null;
+    this.tokenExpiresAt = null;
+    this.user = null;
+    this.dashboardCampaignsRaw = [];
+    this.inventoryInProgressRaw = [];
+    this.detailCampaignsRaw.clear();
+    this.gameEventDrops = [];
+    this.claimBackoff.clear();
+    this.failedCooldowns.clear();
+    this.persistAuth();
+    this.rebuildCampaigns();
+    this.addLog('info', 'Twitch 계정에서 로그아웃되었습니다.');
+    this.scheduleEmit();
+    return { ok: true };
+  }
+
+  async syncNow(
+    quick = false,
+    claimAfter = false,
+  ): Promise<{ ok: boolean; message?: string }> {
     if (this.isSyncing) {
       return { ok: true, message: '이미 동기화 중입니다.' };
     }
@@ -339,53 +604,106 @@ export class MinerController {
 
     try {
       const shouldRefreshPublic =
-        !this.isLoggedIn ||
+        !this.accessToken ||
         !quick ||
         Date.now() - this.lastPublicPreviewAt >= PUBLIC_PREVIEW_THROTTLE_MS;
       if (shouldRefreshPublic) {
         await this.refreshPublicTarkovPreview();
       }
 
-      const loggedIn = await this.syncService.hasAuthCookie();
-      this.isLoggedIn = loggedIn;
-
-      if (!loggedIn) {
+      if (!this.accessToken) {
         return { ok: false, message: '로그인이 필요합니다.' };
       }
 
-      const bundle = quick
-        ? await this.syncService.quickSyncInventory(
-            this.settings.campaignPriorityOrder,
-            this.publicTarkovCampaignsRaw,
-          )
-        : await this.syncService.syncAll(
-            this.settings.campaignPriorityOrder,
-            this.publicTarkovCampaignsRaw,
-            this.settings,
-          );
-
-      // Guard against logout completing mid-sync
-      if (!this.isLoggedIn) {
-        return { ok: false, message: '로그아웃되었습니다.' };
+      await this.refreshTokenIfNeeded(false);
+      let token = this.accessToken;
+      if (!token) {
+        return { ok: false, message: '로그인이 필요합니다.' };
       }
 
-      this.user = bundle.user ?? this.syncService.getCurrentUser();
-      this.campaigns = bundle.campaigns;
-      this.gameEventDrops = bundle.gameEventDrops;
-      this.miner.lastSyncAt = new Date().toISOString();
-      this.miner.nextSyncAt = this.miner.running
-        ? new Date(Date.now() + this.settings.syncIntervalSec * 1000).toISOString()
-        : null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          if (quick) {
+            const inv = await this.client.fetchInventoryOnly(token);
+            if (!this.accessToken) return { ok: false, message: '로그아웃되었습니다.' };
+            this.user = inv.user;
+            this.inventoryInProgressRaw = inv.inventoryInProgress;
+            if (inv.gameEventDrops.length > 0) {
+              this.gameEventDrops = inv.gameEventDrops;
+            }
+            this.rebuildCampaigns();
+          } else {
+            const full = await this.client.fetchAccountFull(token);
+            if (!this.accessToken) return { ok: false, message: '로그아웃되었습니다.' };
+            this.user = full.user;
+            this.dashboardCampaignsRaw = full.dashboard;
+            this.inventoryInProgressRaw = full.inventoryInProgress;
+            this.gameEventDrops = full.gameEventDrops;
 
-      if (!quick) {
-        const tarkovCount = bundle.campaigns.filter((c) => isTarkovGame(c.game.name)).length;
-        this.addLog(
-          'info',
-          `동기화 완료: 전체 ${bundle.campaigns.length}개 캠페인 (타르코프 ${tarkovCount}개)`,
-        );
+            // Prune stale detail cache entries
+            const activeIds = new Set<string>();
+            for (const c of this.dashboardCampaignsRaw) if (c?.id) activeIds.add(String(c.id));
+            for (const c of this.inventoryInProgressRaw) if (c?.id) activeIds.add(String(c.id));
+            for (const c of this.publicTarkovCampaignsRaw) if (c?.id) activeIds.add(String(c.id));
+            for (const id of Array.from(this.detailCampaignsRaw.keys())) {
+              if (!activeIds.has(id)) this.detailCampaignsRaw.delete(id);
+            }
+
+            this.rebuildCampaigns();
+            const needDetails = selectCampaignsNeedingDetails(
+              this.campaigns,
+              new Set(this.detailCampaignsRaw.keys()),
+              this.settings,
+              18,
+            );
+            const settled = await Promise.allSettled(
+              needDetails.map((c) =>
+                this.client.fetchCampaignDetail(token!, full.user.login, c.id),
+              ),
+            );
+            for (const s of settled) {
+              if (s.status === 'rejected' && s.reason instanceof TwitchAuthError) {
+                throw s.reason;
+              }
+              if (s.status === 'fulfilled' && s.value?.id) {
+                this.detailCampaignsRaw.set(String(s.value.id), s.value);
+              }
+            }
+            this.rebuildCampaigns();
+            const tarkovCount = this.campaigns.filter((c) => isTarkovGame(c.game.name)).length;
+            this.addLog(
+              'info',
+              `동기화 완료: 전체 ${this.campaigns.length}개 캠페인 (타르코프 ${tarkovCount}개)`,
+            );
+          }
+
+          this.miner.lastSyncAt = new Date().toISOString();
+          this.miner.nextSyncAt = this.miner.running
+            ? new Date(
+                Date.now() +
+                  (this.miner.phase === 'waiting_for_campaign'
+                    ? WAITING_RETRY_MS
+                    : this.settings.syncIntervalSec * 1000),
+              ).toISOString()
+            : null;
+          this.persistAuth();
+          if (claimAfter) {
+            await this.claimReadyDropsIfEnabled(null);
+          }
+          return { ok: true };
+        } catch (err) {
+          if (
+            err instanceof TwitchAuthError &&
+            attempt === 0 &&
+            (await this.refreshTokenIfNeeded(true, token))
+          ) {
+            token = this.accessToken ?? '';
+            if (token) continue;
+          }
+          throw err;
+        }
       }
-
-      return { ok: true };
+      return { ok: false, message: '토큰 갱신 실패' };
     } catch (err) {
       this.addLog('error', `동기화 실패: ${String(err)}`);
       return { ok: false, message: String(err) };
@@ -398,36 +716,54 @@ export class MinerController {
   async ensureCampaignDetails(
     campaignId: string,
   ): Promise<{ ok: boolean; message?: string }> {
-    if (!this.isLoggedIn) {
+    if (!this.accessToken || !this.user) {
       return { ok: false, message: '로그인이 필요합니다.' };
     }
-    const bundle = await this.syncService.fetchCampaignDetails(
-      campaignId,
-      this.settings.campaignPriorityOrder,
-      this.publicTarkovCampaignsRaw,
-    );
-    if (!bundle) {
-      return { ok: false, message: '캠페인 상세 정보를 불러오지 못했습니다.' };
+    try {
+      await this.refreshTokenIfNeeded(false);
+      let token = this.accessToken;
+      if (!token) return { ok: false, message: '로그인이 필요합니다.' };
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const detail = await this.client.fetchCampaignDetail(
+            token,
+            this.user.login,
+            campaignId,
+          );
+          if (!detail) {
+            return { ok: false, message: '캠페인 상세 정보를 불러오지 못했습니다.' };
+          }
+          this.detailCampaignsRaw.set(String(detail.id), detail);
+          this.rebuildCampaigns();
+          this.scheduleEmit();
+          return { ok: true };
+        } catch (err) {
+          if (
+            err instanceof TwitchAuthError &&
+            attempt === 0 &&
+            (await this.refreshTokenIfNeeded(true, token))
+          ) {
+            token = this.accessToken ?? '';
+            if (token) continue;
+          }
+          throw err;
+        }
+      }
+      return { ok: false, message: '토큰 갱신 실패' };
+    } catch (err) {
+      return { ok: false, message: String(err) };
     }
-    if (!this.isLoggedIn) return { ok: false, message: '로그아웃되었습니다.' };
-    this.campaigns = bundle.campaigns;
-    this.gameEventDrops = bundle.gameEventDrops;
-    this.scheduleEmit();
-    return { ok: true };
   }
 
   async startMining(): Promise<{ ok: boolean; message?: string }> {
     const token = ++this.runToken;
-    const loggedIn = await this.syncService.hasAuthCookie();
-    if (token !== this.runToken) return { ok: true };
-    if (!loggedIn) {
-      this.isLoggedIn = false;
-      this.addLog('warn', '먼저 Twitch 계정에 로그인해 주세요.');
+    if (!this.accessToken) {
+      this.addLog('warn', '먼저 Twitch 기기 로그인을 완료해 주세요.');
       this.scheduleEmit();
-      return { ok: false, message: '먼저 Twitch 계정에 로그인해 주세요.' };
+      return { ok: false, message: '먼저 Twitch 기기 로그인을 완료해 주세요.' };
     }
 
-    this.isLoggedIn = true;
     this.clearTimers();
     this.miner.running = true;
     this.miner.phase = 'syncing';
@@ -437,13 +773,12 @@ export class MinerController {
     this.lastDropProgressKey = null;
     this.lastDropMinutes = -1;
     this.lastDropProgressAt = Date.now();
-    this.consecutiveUnhealthyTicks = 0;
     this.scheduleEmit();
 
-    this.addLog('info', '자동 드롭스 파밍 엔진을 시작합니다.');
+    this.addLog('info', '초경량 무영상(Streamless) 자동 드롭스 파밍을 시작합니다.');
 
     try {
-      await this.syncNow(false);
+      await this.syncNow(false, false);
       if (!this.isRunActive(token)) return { ok: true };
 
       await this.claimReadyDropsIfEnabled(token);
@@ -471,16 +806,44 @@ export class MinerController {
     this.miner.currentDropId = null;
     this.miner.nextSyncAt = null;
     this.miner.stalledCycles = 0;
-    this.consecutiveUnhealthyTicks = 0;
-    await this.watcher.stop();
+    this.watcher.stop();
     this.addLog('info', '자동 드롭스 파밍을 중지했습니다.');
     this.scheduleEmit();
     return { ok: true };
   }
 
-  togglePreview(visible?: boolean): { ok: boolean; visible: boolean } {
-    const next = this.watcher.setPreviewVisible(visible);
-    return { ok: true, visible: next };
+  private handleSessionProgress(session: DropSessionInfo, channel: LiveChannel): void {
+    let triggerSync = false;
+    let loggedMsg: string | null = null;
+    for (const c of this.campaigns) {
+      if (c.status !== 'ACTIVE') continue;
+      for (const d of c.drops) {
+        if (d.id !== session.dropID) continue;
+        const prevM = d.currentMinutesWatched;
+        if (session.currentMinutesWatched > prevM) {
+          d.currentMinutesWatched = session.currentMinutesWatched;
+          const reqM = d.requiredMinutesWatched;
+          this.miner.stalledCycles = 0;
+          this.lastDropMinutes = session.currentMinutesWatched;
+          this.lastDropProgressKey = `${c.id}:${d.id}`;
+          this.lastDropProgressAt = Date.now();
+          this.miner.statusText = `${channel.displayName} 적립 중 · ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
+          loggedMsg = `실시간 진행도 상승: ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
+          if (reqM > 0 && prevM < reqM && reqM <= session.currentMinutesWatched) {
+            triggerSync = true;
+          }
+        }
+        break;
+      }
+    }
+
+    if (loggedMsg) {
+      this.addLog('success', loggedMsg);
+      this.scheduleEmit();
+    }
+    if (triggerSync && this.miner.running) {
+      void this.syncNow(true, true);
+    }
   }
 
   private clearTimers(): void {
@@ -527,7 +890,7 @@ export class MinerController {
     this.waitingTimer = setTimeout(() => {
       this.waitingTimer = null;
       if (this.isRunActive(token)) {
-        void this.syncNow(false).then(() => {
+        void this.syncNow(false, true).then(() => {
           if (this.isRunActive(token)) {
             return this.runMiningDecision(false, token);
           }
@@ -543,14 +906,14 @@ export class MinerController {
 
     this.pruneFailedCooldowns();
     this.syncCycleCount += 1;
-    const isFullSync = this.syncCycleCount % 5 === 0;
-    const syncRes = await this.syncNow(!isFullSync);
+    const isFullSync =
+      this.miner.phase === 'waiting_for_campaign' || this.syncCycleCount % 5 === 0;
+    const syncRes = await this.syncNow(!isFullSync, false);
     if (!this.isRunActive(token)) return;
 
     await this.claimReadyDropsIfEnabled(token);
     if (!this.isRunActive(token)) return;
 
-    // Only advance stall detection on successful syncs and threshold by elapsed time (>= 7 min)
     if (
       syncRes.ok &&
       this.miner.phase === 'watching' &&
@@ -570,7 +933,10 @@ export class MinerController {
           } else {
             this.miner.stalledCycles += 1;
             const stalledMs = now - this.lastDropProgressAt;
-            if (stalledMs >= STALL_THRESHOLD_MS) {
+            if (
+              this.miner.stalledCycles >= STALL_CYCLES_THRESHOLD &&
+              stalledMs >= STALL_THRESHOLD_MS
+            ) {
               const badLogin = this.miner.watcher.channelLogin;
               if (badLogin) {
                 this.failedCooldowns.set(badLogin, now + CHANNEL_STALL_COOLDOWN_MS);
@@ -600,130 +966,133 @@ export class MinerController {
   private async onWatchdogTick(): Promise<void> {
     const token = this.runToken;
     if (!this.isRunActive(token) || this.miner.phase !== 'watching') return;
-    const currentLogin = this.miner.watcher.channelLogin;
-    if (!currentLogin) return;
+    const active = this.watcher.getActiveChannel();
+    if (!active) return;
 
     this.pruneFailedCooldowns();
-
     try {
-      const [liveCheck, health] = await Promise.all([
-        fetchChannelLiveAndCampaigns(currentLogin),
-        this.watcher.checkPlayerHealth(),
-      ]);
+      const liveCheck = await this.client.fetchChannelLiveAndCampaigns(
+        active.login,
+        this.accessToken,
+      );
       if (!this.isRunActive(token)) return;
 
       const camp = this.campaigns.find((c) => c.id === this.miner.currentCampaignId);
-      if (!camp) {
-        await this.runMiningDecision(false, token);
-        return;
+      const live = liveCheck.channel;
+      if (live && active.fromDropsDirectory) {
+        live.fromDropsDirectory = true;
       }
 
-      const live = liveCheck.channel;
-      const hasAcl = camp.allowIsEnabled && camp.allowedChannels.length > 0;
-      const matchesGame =
-        Boolean(live) &&
-        ((Boolean(camp.game.id) && live!.gameId === camp.game.id) ||
-          (Boolean(camp.game.name) &&
-            normalizeGameName(live!.gameName) === normalizeGameName(camp.game.name)));
-      const stillDropsValid = hasAcl || Boolean(live?.dropsEnabled);
-
-      if (!live || !matchesGame || !stillDropsValid) {
-        this.failedCooldowns.set(currentLogin, Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS);
+      if (!isWatchdogChannelValid(live, camp, this.settings)) {
+        this.failedCooldowns.set(active.login, Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS);
         this.addLog(
           'warn',
-          `${currentLogin} 방송이 종료되었거나 게임/드롭스 상태가 변경되어 새 채널을 찾습니다.`,
+          `${active.login} 방송이 종료되었거나 게임/드롭스 상태가 변경되어 새 채널을 찾습니다.`,
         );
         await this.runMiningDecision(false, token);
         return;
       }
 
-      this.watcher.updateChannelMetadata(live);
-
-      if (health.playing) {
-        this.consecutiveUnhealthyTicks = 0;
-      } else {
-        this.consecutiveUnhealthyTicks += 1;
-        if (this.consecutiveUnhealthyTicks >= 3) {
-          this.failedCooldowns.set(currentLogin, Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS);
-          this.addLog(
-            'warn',
-            `${currentLogin} 플레이어가 연속 ${this.consecutiveUnhealthyTicks}회 재생 실패하여 다른 채널로 전환합니다.`,
-          );
-          this.consecutiveUnhealthyTicks = 0;
-          await this.runMiningDecision(false, token);
-        } else if (this.consecutiveUnhealthyTicks === 2) {
-          this.addLog(
-            'warn',
-            `${currentLogin} 플레이어 재생이 멈춰 있어 페이지를 다시 연결합니다.`,
-          );
-          try {
-            await this.watcher.watchChannel(live);
-          } catch (err) {
-            this.addLog('warn', `플레이어 재연결 실패: ${String(err)}`);
-          }
-        }
+      if (live) {
+        this.watcher.updateChannelMetadata(live);
       }
     } catch {
       // Transient network hiccup; retry on next watchdog tick
     }
   }
 
-  private async claimReadyDropsIfEnabled(token: number): Promise<void> {
-    if (!this.settings.autoClaim || !this.isRunActive(token)) return;
+  private async claimWithRefresh(dropInstanceID: string): Promise<ClaimResult> {
+    await this.refreshTokenIfNeeded(false);
+    let token = this.accessToken;
+    if (!token) {
+      return { ok: false, message: '로그인이 필요합니다.' };
+    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await this.client.claimDrop(token, dropInstanceID);
+      } catch (err) {
+        if (
+          err instanceof TwitchAuthError &&
+          attempt === 0 &&
+          (await this.refreshTokenIfNeeded(true, token))
+        ) {
+          token = this.accessToken ?? '';
+          if (token) continue;
+        }
+        throw err;
+      }
+    }
+    return { ok: false, message: '토큰 갱신 실패' };
+  }
+
+  private async claimReadyDropsIfEnabled(token: number | null): Promise<void> {
+    if (!this.settings.autoClaim || !this.accessToken) return;
+    if (token !== null && !this.isRunActive(token)) return;
+
     const now = Date.now();
     const claimable = getClaimableDrops(this.campaigns).filter(({ drop }) => {
       if (!drop.dropInstanceID) return false;
       const backoff = this.claimBackoff.get(drop.dropInstanceID);
-      return !backoff || backoff.retryAfter <= now;
+      if (!backoff) return true;
+      if (backoff.permanent || backoff.attempts >= MAX_CLAIM_RETRIES) return false;
+      return backoff.retryAfter <= now;
     });
     if (claimable.length === 0) return;
 
     const prevPhase = this.miner.phase;
-    this.miner.phase = 'claiming';
-    this.miner.statusText = `수령 가능한 드롭스 ${claimable.length}개 자동 수령 중...`;
-    this.scheduleEmit();
+    if (token !== null) {
+      this.miner.phase = 'claiming';
+      this.miner.statusText = `수령 가능한 드롭스 ${claimable.length}개 자동 수령 중...`;
+      this.scheduleEmit();
+    }
 
     for (const { campaign, drop } of claimable) {
-      if (!this.isRunActive(token)) return;
-      if (!drop.dropInstanceID) continue;
+      if (token !== null && !this.isRunActive(token)) return;
+      const instId = drop.dropInstanceID;
+      if (!instId) continue;
+
       this.addLog('info', `[자동 수령] ${campaign.game.displayName} — ${drop.name}`);
-      const res = await this.syncService.claimDrop(drop.dropInstanceID, {
-        dropName: drop.name,
-        dropId: drop.id,
-        campaignId: campaign.id,
-      });
-      if (res.ok) {
-        this.claimBackoff.delete(drop.dropInstanceID);
-        drop.isClaimed = true;
-        drop.isClaimable = false;
-        this.recordClaimedDrop(campaign, drop.id, drop.name, 'auto');
-        this.addLog('success', `수령 완료: ${campaign.game.displayName} — ${drop.name}`);
-        this.showClaimNotification(campaign.game.displayName, drop.name);
-      } else {
-        const prev = this.claimBackoff.get(drop.dropInstanceID);
-        const attempts = (prev?.attempts ?? 0) + 1;
-        const delayMs = Math.min(
-          CLAIM_BACKOFF_MAX_MS,
-          CLAIM_BACKOFF_BASE_MS * 2 ** (attempts - 1),
-        );
-        this.claimBackoff.set(drop.dropInstanceID, {
-          attempts,
-          retryAfter: Date.now() + delayMs,
-        });
-        this.addLog(
-          'error',
-          `자동 수령 실패 (${drop.name}, ${Math.round(delayMs / 60_000)}분 후 재시도): ${res.message}`,
-        );
+      try {
+        const res = await this.claimWithRefresh(instId);
+        if (res.ok) {
+          this.claimBackoff.delete(instId);
+          drop.isClaimed = true;
+          drop.isClaimable = false;
+          this.recordClaimedDrop(campaign, drop.id, drop.name, 'auto');
+          this.addLog('success', `수령 완료: ${campaign.game.displayName} — ${drop.name}`);
+          this.showClaimNotification(campaign.game.displayName, drop.name);
+        } else {
+          this.recordClaimFailure(instId, Boolean(res.permanent));
+          this.addLog('error', `자동 수령 실패 (${drop.name}): ${res.message}`);
+        }
+      } catch (err) {
+        this.recordClaimFailure(instId, false);
+        this.addLog('error', `자동 수령 오류 (${drop.name}): ${String(err)}`);
       }
     }
 
-    if (this.isRunActive(token)) {
+    if (token !== null && this.isRunActive(token)) {
       this.miner.phase = prevPhase;
       this.scheduleEmit();
     }
   }
 
+  private recordClaimFailure(dropInstanceID: string, permanent: boolean): void {
+    const prev = this.claimBackoff.get(dropInstanceID);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const delayMs = Math.min(CLAIM_BACKOFF_MAX_MS, CLAIM_BACKOFF_BASE_MS * 3 ** (attempts - 1));
+    this.claimBackoff.set(dropInstanceID, {
+      attempts,
+      permanent: permanent || attempts >= MAX_CLAIM_RETRIES,
+      retryAfter: Date.now() + delayMs,
+    });
+  }
+
   async claimDropManual(dropInstanceID: string): Promise<ClaimResult> {
+    if (!this.accessToken) {
+      return { ok: false, message: '로그인이 필요합니다.' };
+    }
+
     let targetCampaign: DropCampaign | undefined;
     let targetDropId: string | undefined;
     let targetDropName: string | undefined;
@@ -737,31 +1106,33 @@ export class MinerController {
       }
     }
 
-    const res = await this.syncService.claimDrop(dropInstanceID, {
-      dropName: targetDropName,
-      dropId: targetDropId,
-      campaignId: targetCampaign?.id,
-    });
-    if (res.ok) {
-      this.claimBackoff.delete(dropInstanceID);
-      if (targetCampaign && targetDropId && targetDropName) {
-        const drop = targetCampaign.drops.find((d) => d.id === targetDropId);
-        if (drop) {
-          drop.isClaimed = true;
-          drop.isClaimable = false;
+    try {
+      const res = await this.claimWithRefresh(dropInstanceID);
+      if (res.ok) {
+        this.claimBackoff.delete(dropInstanceID);
+        if (targetCampaign && targetDropId && targetDropName) {
+          const drop = targetCampaign.drops.find((d) => d.id === targetDropId);
+          if (drop) {
+            drop.isClaimed = true;
+            drop.isClaimable = false;
+          }
+          this.recordClaimedDrop(targetCampaign, targetDropId, targetDropName, 'manual');
+          this.addLog(
+            'success',
+            `수동 수령 완료: ${targetCampaign.game.displayName} — ${targetDropName}`,
+          );
+          this.showClaimNotification(targetCampaign.game.displayName, targetDropName);
         }
-        this.recordClaimedDrop(targetCampaign, targetDropId, targetDropName, 'manual');
-        this.addLog(
-          'success',
-          `수동 수령 완료: ${targetCampaign.game.displayName} — ${targetDropName}`,
-        );
-        this.showClaimNotification(targetCampaign.game.displayName, targetDropName);
+        this.scheduleEmit();
+      } else {
+        this.addLog('error', `수령 실패: ${res.message}`);
       }
-      this.scheduleEmit();
-    } else {
-      this.addLog('error', `수령 실패: ${res.message}`);
+      return res;
+    } catch (err) {
+      const msg = String(err);
+      this.addLog('error', `수령 실패: ${msg}`);
+      return { ok: false, message: msg };
     }
-    return res;
   }
 
   private recordClaimedDrop(
@@ -773,9 +1144,20 @@ export class MinerController {
     const drop = campaign.drops.find((d) => d.id === dropId);
     const benefit = drop?.benefits[0];
     const itemId = `${campaign.id}:${dropId}`;
-    this.syncService.markDropsClaimed([
-      { campaignId: campaign.id, dropId, dropInstanceID: drop?.dropInstanceID },
-    ]);
+    this.claimedDropIds.add(itemId);
+    if (drop?.dropInstanceID) this.claimedInstanceIds.add(drop.dropInstanceID);
+
+    // Unlock dependent precondition drops immediately in local view
+    const claimedIds = new Set(campaign.drops.filter((d) => d.isClaimed).map((d) => d.id));
+    for (const d of campaign.drops) {
+      if (
+        d.preconditionDropIds.length > 0 &&
+        d.preconditionDropIds.every((pid) => claimedIds.has(pid))
+      ) {
+        d.hasPreconditionsMet = true;
+      }
+    }
+
     if (this.claimHistory.some((h) => h.id === itemId)) return;
 
     const item: ClaimedHistoryItem = {
@@ -824,8 +1206,7 @@ export class MinerController {
 
     const target = selectNextTargetCampaign(this.campaigns, this.settings, Date.now());
     if (!target) {
-      await this.watcher.stop();
-      if (!this.isRunActive(token)) return;
+      this.watcher.stop();
       this.miner.phase = 'waiting_for_campaign';
       this.miner.currentCampaignId = null;
       this.miner.currentDropId = null;
@@ -852,7 +1233,7 @@ export class MinerController {
       currentStatus.active
     ) {
       this.miner.currentDropId = drop.id;
-      this.miner.statusText = `${currentStatus.channelDisplayName} 시청 중 · ${drop.name} (${drop.currentMinutesWatched}/${drop.requiredMinutesWatched}분)`;
+      this.miner.statusText = `${currentStatus.channelDisplayName} 적립 중 · ${drop.name} (${drop.currentMinutesWatched}/${drop.requiredMinutesWatched}분)`;
       this.scheduleEmit();
       return;
     }
@@ -868,9 +1249,9 @@ export class MinerController {
     try {
       if (campaign.allowIsEnabled && campaign.allowedChannels.length > 0) {
         const ids = campaign.allowedChannels.map((c) => c.id).filter(Boolean);
-        liveCandidates = await fetchUsersLiveStatus(ids);
+        liveCandidates = await this.client.fetchUsersLiveStatus(ids);
       } else {
-        liveCandidates = await fetchGameDropsStreams(campaign.game.name, 25);
+        liveCandidates = await this.client.fetchGameDropsStreams(campaign.game.name, 25);
       }
     } catch (err) {
       this.addLog('warn', `라이브 채널 조회 실패 (${campaign.game.name}): ${String(err)}`);
@@ -887,8 +1268,7 @@ export class MinerController {
     );
 
     if (ranked.length === 0) {
-      await this.watcher.stop();
-      if (!this.isRunActive(token)) return;
+      this.watcher.stop();
       this.miner.phase = 'waiting_for_campaign';
       this.miner.statusText = `[${campaign.game.displayName}] 현재 시청 가능한 DropsEnabled 채널이 없습니다. 잠시 후 재시도합니다.`;
       this.addLog('warn', this.miner.statusText);
@@ -897,60 +1277,45 @@ export class MinerController {
       return;
     }
 
-    // Verify top candidates concurrently via Promise.allSettled; never pick a proven-offline channel
-    const toVerify = ranked.slice(0, 4);
-    const verifyResults = await Promise.allSettled(
-      toVerify.map((candidate) => fetchChannelLiveAndCampaigns(candidate.login)),
-    );
-    if (!this.isRunActive(token)) return;
+    let chosen: LiveChannel | null = null;
+    let fallbackVerified: LiveChannel | null = null;
 
-    const hasAcl = campaign.allowIsEnabled && campaign.allowedChannels.length > 0;
-    let verifiedCampaignChannel: LiveChannel | null = null;
-    let firstVerifiedLive: LiveChannel | null = null;
-    const provenOfflineLogins = new Set<string>();
-
-    for (let i = 0; i < toVerify.length; i += 1) {
-      const candidate = toVerify[i];
-      const settled = verifyResults[i];
-      if (settled.status !== 'fulfilled') {
-        // Network error during verification — keep candidate eligible as fallback
-        if (!firstVerifiedLive) firstVerifiedLive = candidate;
-        continue;
-      }
-      const check = settled.value;
-      if (!check.channel) {
-        provenOfflineLogins.add(candidate.login.toLowerCase());
-        this.failedCooldowns.set(
-          candidate.login.toLowerCase(),
-          Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS,
-        );
-        continue;
-      }
-      const matchesGame =
-        (Boolean(campaign.game.id) && check.channel.gameId === campaign.game.id) ||
-        (Boolean(campaign.game.name) &&
-          normalizeGameName(check.channel.gameName) === normalizeGameName(campaign.game.name));
-      const validDrops = hasAcl || check.channel.dropsEnabled;
-      if (matchesGame && validDrops) {
-        if (!firstVerifiedLive) firstVerifiedLive = check.channel;
-        if (check.campaigns.some((c: any) => String(c.id) === campaign.id)) {
-          verifiedCampaignChannel = check.channel;
-          break;
-        }
-      }
-    }
-
-    let chosen: LiveChannel | null = verifiedCampaignChannel ?? firstVerifiedLive;
-    if (!chosen) {
-      chosen =
-        ranked.slice(4).find((c) => !provenOfflineLogins.has(c.login.toLowerCase())) ?? null;
-    }
-
-    if (!chosen) {
-      await this.watcher.stop();
+    for (const candidate of ranked.slice(0, 6)) {
       if (!this.isRunActive(token)) return;
+      try {
+        const check = await this.client.fetchChannelLiveAndCampaigns(
+          candidate.login,
+          this.accessToken,
+        );
+        if (!check.channel) {
+          this.failedCooldowns.set(
+            candidate.login.toLowerCase(),
+            Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS,
+          );
+          continue;
+        }
+        if (candidate.fromDropsDirectory) {
+          check.channel.fromDropsDirectory = true;
+        }
+        if (isWatchdogChannelValid(check.channel, campaign, this.settings)) {
+          if (check.campaigns.some((c: any) => String(c.id) === campaign.id)) {
+            chosen = check.channel;
+            break;
+          }
+          if (!fallbackVerified) {
+            fallbackVerified = check.channel;
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    chosen = chosen ?? fallbackVerified;
+    if (!chosen) {
+      this.watcher.stop();
       this.miner.phase = 'waiting_for_campaign';
-      this.miner.statusText = `[${campaign.game.displayName}] 후보 채널이 모두 오프라인 상태입니다. 잠시 후 재시도합니다.`;
+      this.miner.statusText = `[${campaign.game.displayName}] 검증된 Drops 활성 방송이 없습니다. 잠시 후 재시도합니다.`;
       this.addLog('warn', this.miner.statusText);
       this.scheduleEmit();
       this.armWaitingTimer(token);
@@ -965,28 +1330,13 @@ export class MinerController {
     );
 
     this.miner.phase = 'watching';
-    this.miner.statusText = `${chosen.displayName} 시청 중 · ${drop.name} (${drop.currentMinutesWatched}/${drop.requiredMinutesWatched}분)`;
+    this.miner.statusText = `${chosen.displayName} 적립 중 · ${drop.name} (${drop.currentMinutesWatched}/${drop.requiredMinutesWatched}분)`;
     this.lastDropProgressKey = `${campaign.id}:${drop.id}`;
     this.lastDropMinutes = drop.currentMinutesWatched;
     this.lastDropProgressAt = Date.now();
     this.miner.stalledCycles = 0;
-    this.consecutiveUnhealthyTicks = 0;
+    this.watcher.watchChannel(chosen);
     this.scheduleEmit();
-
-    try {
-      await this.watcher.watchChannel(chosen);
-    } catch (err) {
-      if (!this.isRunActive(token)) return;
-      this.failedCooldowns.set(
-        chosen.login.toLowerCase(),
-        Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS,
-      );
-      this.miner.phase = 'waiting_for_campaign';
-      this.miner.statusText = `${chosen.displayName} 방송 창 로드 실패. 잠시 후 재시도합니다.`;
-      this.addLog('warn', `시청 창 로드 실패 (${chosen.displayName}): ${String(err)}`);
-      this.scheduleEmit();
-      this.armWaitingTimer(token);
-    }
   }
 
   updateSettings(partial: Partial<AppSettings>): AppSettings {
@@ -1034,7 +1384,7 @@ export class MinerController {
       disabledCampaignIds: Array.from(disabledSet),
     });
 
-    if (enabled && this.isLoggedIn) {
+    if (enabled && this.accessToken) {
       const camp = this.campaigns.find((c) => c.id === campaignId);
       if (camp && camp.drops.length === 0) {
         void this.ensureCampaignDetails(campaignId);
@@ -1050,8 +1400,6 @@ export class MinerController {
   ): AppSettings {
     const validIds = this.campaigns.map((c) => c.id);
     const currentOrder = prunePriorityOrder(this.settings.campaignPriorityOrder, validIds);
-
-    // Ensure all current campaigns are included
     for (const id of validIds) {
       if (!currentOrder.includes(id)) currentOrder.push(id);
     }
@@ -1108,7 +1456,9 @@ export class MinerController {
   }
 
   destroy(): void {
+    this.isDestroyed = true;
     this.runToken += 1;
+    this.devicePollToken += 1;
     this.clearTimers();
     if (this.emitTimer) {
       clearTimeout(this.emitTimer);
@@ -1117,6 +1467,6 @@ export class MinerController {
     this.failedCooldowns.clear();
     this.claimBackoff.clear();
     this.watcher.destroy();
-    this.syncService.destroy();
+    this.client.destroy();
   }
 }

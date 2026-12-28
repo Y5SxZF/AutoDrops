@@ -594,13 +594,13 @@ export function rankEligibleChannels(
     if (cooldownUntil > nowMs) return false;
 
     const gameMatches =
-      (Boolean(targetGameId) && ch.gameId === targetGameId) ||
+      (Boolean(targetGameId) && Boolean(ch.gameId) && ch.gameId === targetGameId) ||
       (Boolean(targetGameNorm) && normalizeGameName(ch.gameName) === targetGameNorm);
     if (!gameMatches) return false;
 
     if (hasAcl) {
       if (!aclIds.has(ch.id) && !aclLogins.has(login)) return false;
-    } else if (!ch.dropsEnabled) {
+    } else if (!ch.dropsEnabled && !ch.fromDropsDirectory) {
       return false;
     }
 
@@ -618,6 +618,116 @@ export function rankEligibleChannels(
 
     return b.viewersCount - a.viewersCount;
   });
+}
+
+export function isWatchdogChannelValid(
+  live: LiveChannel | null,
+  campaign: DropCampaign | undefined,
+  settings: Pick<AppSettings, 'blockedChannels'>,
+): boolean {
+  if (!live || !campaign || campaign.status !== 'ACTIVE') return false;
+  const login = (live.login ?? '').toLowerCase();
+  if (!login) return false;
+  const blocked = new Set(
+    settings.blockedChannels.map((c) => c.trim().toLowerCase()).filter(Boolean),
+  );
+  if (blocked.has(login)) return false;
+
+  const targetGid = campaign.game?.id ?? '';
+  const targetGnorm = normalizeGameName(campaign.game?.name);
+  const liveGid = live.gameId ?? '';
+  const liveGnorm = normalizeGameName(live.gameName);
+  const gameMatch =
+    (Boolean(targetGid) && Boolean(liveGid) && liveGid === targetGid) ||
+    (Boolean(targetGnorm) && liveGnorm === targetGnorm);
+  if (!gameMatch) return false;
+
+  const hasAcl = campaign.allowIsEnabled && campaign.allowedChannels.length > 0;
+  if (hasAcl) {
+    const aclIds = new Set(campaign.allowedChannels.map((c) => c.id).filter(Boolean));
+    const aclLogins = new Set(
+      campaign.allowedChannels.map((c) => c.login.toLowerCase()).filter(Boolean),
+    );
+    if (!aclIds.has(live.id) && !aclLogins.has(login)) return false;
+  } else if (!live.dropsEnabled && !live.fromDropsDirectory) {
+    return false;
+  }
+
+  if (Array.isArray(live.verifiedCampaignIds) && live.verifiedCampaignIds.length > 0) {
+    if (!live.verifiedCampaignIds.includes(campaign.id) && !live.fromDropsDirectory) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveHlsUri(line: string, baseUrl?: string): string | null {
+  const uri = line.trim();
+  if (!uri || uri.startsWith('#')) return null;
+  if (uri.startsWith('https://') || uri.startsWith('http://')) {
+    return uri;
+  }
+  if (baseUrl) {
+    try {
+      const resolved = new URL(uri, baseUrl);
+      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+        return resolved.toString();
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function parseHlsLowestVariant(
+  masterM3u8: string,
+  baseUrl?: string,
+): string | null {
+  const variants: Array<{ bw: number; url: string }> = [];
+  const lines = masterM3u8
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let pendingBw: number | null = null;
+
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      const match = /BANDWIDTH=(\d+)/.exec(line);
+      pendingBw = match ? Number.parseInt(match[1], 10) : 1_000_000_000;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    const resolved = resolveHlsUri(line, baseUrl);
+    if (resolved) {
+      variants.push({ bw: pendingBw ?? 1_000_000_000, url: resolved });
+      pendingBw = null;
+    }
+  }
+
+  if (variants.length === 0) return null;
+  variants.sort((a, b) => a.bw - b.bw);
+  return variants[0].url;
+}
+
+export function parseHlsAllSegments(
+  mediaM3u8: string,
+  baseUrl?: string,
+): string[] {
+  const segments: string[] = [];
+  for (const line of mediaM3u8.split(/\r?\n/)) {
+    const resolved = resolveHlsUri(line, baseUrl);
+    if (resolved) segments.push(resolved);
+  }
+  return segments;
+}
+
+export function parseHlsLastSegment(
+  mediaM3u8: string,
+  baseUrl?: string,
+): string | null {
+  const segments = parseHlsAllSegments(mediaM3u8, baseUrl);
+  return segments.length > 0 ? segments[segments.length - 1] : null;
 }
 
 export interface ExtractedGqlPayload {

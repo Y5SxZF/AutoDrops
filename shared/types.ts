@@ -88,21 +88,35 @@ export interface LiveChannel {
   viewersCount: number;
   gameId: string;
   gameName: string;
+  streamId?: string;
   dropsEnabled: boolean;
+  fromDropsDirectory?: boolean;
   verifiedCampaignIds?: string[];
+}
+
+export interface DeviceAuthState {
+  status: 'idle' | 'pending' | 'success' | 'expired' | 'error';
+  userCode: string | null;
+  verificationUri: string | null;
+  expiresAt: number | null;
+  message: string;
 }
 
 export interface WatcherStatus {
   active: boolean;
+  channelId: string | null;
+  streamId: string | null;
   channelLogin: string | null;
   channelDisplayName: string | null;
   streamTitle: string | null;
   viewersCount: number;
+  gameId: string | null;
   gameName: string | null;
-  previewVisible: boolean;
-  videoPlaying: boolean;
-  videoQuality: string | null;
   startedAt: string | null;
+  hlsHeartbeatAt: string | null;
+  hlsStatus: string | null;
+  beaconHeartbeatAt: string | null;
+  beaconStatus: string | null;
 }
 
 export type MinerPhase =
@@ -153,6 +167,7 @@ export interface AppSnapshot {
   user: TwitchUser | null;
   isLoggedIn: boolean;
   isSyncing: boolean;
+  deviceAuth: DeviceAuthState;
   campaigns: DropCampaign[];
   gameEventDrops: GameEventDrop[];
   claimHistory: ClaimedHistoryItem[];
@@ -165,18 +180,20 @@ export interface AppSnapshot {
 export interface ClaimResult {
   ok: boolean;
   alreadyClaimed?: boolean;
+  permanent?: boolean;
   status?: string;
   message: string;
 }
 
 export interface AutoDropsAPI {
   getSnapshot: () => Promise<AppSnapshot>;
-  login: () => Promise<{ ok: boolean; message?: string }>;
+  startDeviceAuth: () => Promise<DeviceAuthState>;
+  cancelDeviceAuth: () => Promise<{ ok: boolean }>;
+  loginWithToken: (token: string) => Promise<{ ok: boolean; message?: string }>;
   logout: () => Promise<{ ok: boolean }>;
   syncNow: () => Promise<{ ok: boolean; message?: string }>;
   startMining: () => Promise<{ ok: boolean; message?: string }>;
   stopMining: () => Promise<{ ok: boolean }>;
-  togglePreview: (visible?: boolean) => Promise<{ ok: boolean; visible: boolean }>;
   claimDrop: (dropInstanceID: string) => Promise<ClaimResult>;
   updateSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
   toggleCampaign: (campaignId: string, enabled: boolean) => Promise<AppSettings>;

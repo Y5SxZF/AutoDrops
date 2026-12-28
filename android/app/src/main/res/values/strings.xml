@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoDrops</string>
+    <string name="notif_channel_service">AutoDrops 실행 상태</string>
+    <string name="notif_channel_claims">AutoDrops 보상 수령 알림</string>
+</resources>

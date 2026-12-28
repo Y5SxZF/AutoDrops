@@ -9,8 +9,12 @@ import {
   isExactOrigin,
   isTarkovGame,
   isTwitchGqlUrl,
+  isWatchdogChannelValid,
   mergeCampaignSources,
   normalizeDrop,
+  parseHlsAllSegments,
+  parseHlsLastSegment,
+  parseHlsLowestVariant,
   prunePriorityOrder,
   rankEligibleChannels,
   selectCampaignsNeedingDetails,
@@ -578,5 +582,55 @@ describe('dropLogic', () => {
     const res = computeUniqueAwardedDrops(history, twitchDrops);
     expect(res.totalUnique).toBe(2);
     expect(res.uniqueGameEventDrops.map((g) => g.id)).toEqual(['ged-2']);
+  });
+
+  it('parses HLS lowest variant, all segments, and last segment including relative URIs', () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080',
+      'https://playlist.ttvnw.net/1080p.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=216000,RESOLUTION=284x160',
+      'https://playlist.ttvnw.net/160p30.m3u8',
+    ].join('\n');
+    expect(parseHlsLowestVariant(master)).toBe('https://playlist.ttvnw.net/160p30.m3u8');
+
+    const relMaster = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nhigh/i.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nlow/i.m3u8\n';
+    expect(parseHlsLowestVariant(relMaster, 'https://usher.ttvnw.net/api/channel/hls/test.m3u8')).toBe(
+      'https://usher.ttvnw.net/api/channel/hls/low/i.m3u8',
+    );
+
+    const media = '#EXTM3U\n#EXTINF:2.0,\nseg-1.ts\n#EXTINF:2.0,\nchunks/seg-2.ts\n';
+    expect(parseHlsAllSegments(media, 'https://cdn.hls.ttvnw.net/live/index.m3u8')).toEqual([
+      'https://cdn.hls.ttvnw.net/live/seg-1.ts',
+      'https://cdn.hls.ttvnw.net/live/chunks/seg-2.ts',
+    ]);
+    expect(parseHlsLastSegment(media, 'https://cdn.hls.ttvnw.net/live/index.m3u8')).toBe(
+      'https://cdn.hls.ttvnw.net/live/chunks/seg-2.ts',
+    );
+  });
+
+  it('accepts fromDropsDirectory channels lacking freeform DropsEnabled tag in ranking and watchdog', () => {
+    const camp = mergeCampaignSources([tarkovLiveMixedCampaign])[0];
+    const jpChannel: LiveChannel = {
+      id: '77',
+      login: 'fps_shaka',
+      displayName: 'fps_shaka',
+      title: 'Tarkov stream',
+      viewersCount: 15000,
+      gameId: '491931',
+      gameName: 'Escape from Tarkov',
+      dropsEnabled: false,
+      fromDropsDirectory: true,
+    };
+
+    const ranked = rankEligibleChannels([jpChannel], camp, baseSettings, new Map(), 1000);
+    expect(ranked.map((c) => c.login)).toEqual(['fps_shaka']);
+    expect(isWatchdogChannelValid(jpChannel, camp, baseSettings)).toBe(true);
+    expect(
+      isWatchdogChannelValid({ ...jpChannel, fromDropsDirectory: false }, camp, baseSettings),
+    ).toBe(false);
+    expect(
+      isWatchdogChannelValid(jpChannel, camp, { blockedChannels: ['fps_shaka'] }),
+    ).toBe(false);
   });
 });

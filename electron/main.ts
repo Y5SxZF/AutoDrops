@@ -4,6 +4,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  safeStorage,
   shell,
   Tray,
 } from 'electron';
@@ -11,13 +12,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AppSnapshot } from '../shared/types';
 import { MinerController } from './services/minerController';
-import { sanitizeSettingsPartial } from './services/storage';
-
-// Prevent Chromium from throttling background playback or timers
-app.commandLine.appendSwitch('disable-background-timer-throttling');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
-app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+import { sanitizeSettingsPartial, type TokenCipher } from './services/storage';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
 
@@ -88,15 +83,9 @@ function rebuildTrayMenu(isMining: boolean): void {
       },
     },
     {
-      label: '시청 창 미리보기 토글',
-      click: () => {
-        miner?.togglePreview();
-      },
-    },
-    {
       label: '지금 동기화',
       click: () => {
-        void miner?.syncNow(false);
+        void miner?.syncNow(false, true);
       },
     },
     { type: 'separator' },
@@ -216,14 +205,33 @@ function registerIpcHandlers(): void {
     if (!miner) throw new Error('MinerController not initialized');
     return miner.getSnapshot();
   });
-  ipcMain.handle('autodrops:login', () =>
-    miner ? miner.login() : { ok: false, message: '초기화되지 않았습니다.' },
+  ipcMain.handle('autodrops:startDeviceAuth', () =>
+    miner
+      ? miner.startDeviceAuth()
+      : {
+          status: 'error' as const,
+          userCode: null,
+          verificationUri: null,
+          expiresAt: null,
+          message: '초기화되지 않았습니다.',
+        },
   );
+  ipcMain.handle('autodrops:cancelDeviceAuth', () =>
+    miner ? miner.cancelDeviceAuth() : { ok: false },
+  );
+  ipcMain.handle('autodrops:loginWithToken', (_e, token: unknown) => {
+    if (typeof token !== 'string' || token.trim().length === 0 || token.length > 512) {
+      return { ok: false, message: '유효하지 않은 토큰 형식입니다.' };
+    }
+    return miner
+      ? miner.loginWithToken(token)
+      : { ok: false, message: '초기화되지 않았습니다.' };
+  });
   ipcMain.handle('autodrops:logout', () =>
     miner ? miner.logout() : { ok: false },
   );
   ipcMain.handle('autodrops:syncNow', () =>
-    miner ? miner.syncNow(false) : { ok: false, message: '초기화되지 않았습니다.' },
+    miner ? miner.syncNow(false, true) : { ok: false, message: '초기화되지 않았습니다.' },
   );
   ipcMain.handle('autodrops:startMining', () =>
     miner ? miner.startMining() : { ok: false, message: '초기화되지 않았습니다.' },
@@ -231,12 +239,6 @@ function registerIpcHandlers(): void {
   ipcMain.handle('autodrops:stopMining', () =>
     miner ? miner.stopMining() : { ok: false },
   );
-  ipcMain.handle('autodrops:togglePreview', (_e, visible?: unknown) => {
-    if (visible !== undefined && typeof visible !== 'boolean') {
-      return { ok: false, visible: false };
-    }
-    return miner ? miner.togglePreview(visible) : { ok: false, visible: false };
-  });
   ipcMain.handle('autodrops:claimDrop', (_e, dropInstanceID: unknown) => {
     if (!isNonEmptyId(dropInstanceID)) {
       return { ok: false, message: '유효하지 않은 드롭스 ID입니다.' };
@@ -345,6 +347,14 @@ function bootstrap(): void {
     app.setAppUserModelId('com.autodrops.app');
 
     let lastTrayMiningState = false;
+    const tokenCipher: TokenCipher | undefined = safeStorage.isEncryptionAvailable()
+      ? {
+          encrypt: (plain: string) => safeStorage.encryptString(plain).toString('base64'),
+          decrypt: (encoded: string) =>
+            safeStorage.decryptString(Buffer.from(encoded, 'base64')),
+        }
+      : undefined;
+
     miner = new MinerController(
       app.getPath('userData'),
       (snapshot: AppSnapshot) => {
@@ -361,6 +371,7 @@ function bootstrap(): void {
           }
         }
       },
+      tokenCipher,
     );
 
     registerIpcHandlers();

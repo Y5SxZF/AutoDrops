@@ -1,303 +1,298 @@
-import { BrowserWindow } from 'electron';
-import path from 'node:path';
 import type { LiveChannel, WatcherStatus } from '../../shared/types';
-import { isAllowedTwitchNavigationUrl } from './dropLogic';
+import {
+  type DropSessionInfo,
+  TwitchAuthError,
+  TwitchHeadlessClient,
+} from './twitchHeadlessClient';
 
-const TWITCH_PARTITION = 'persist:twitch';
+const HLS_INTERVAL_MS = 20_000;
+const BEACON_INTERVAL_MS = 59_000;
+const SESSION_INTERVAL_MS = 30_000;
+const VARIANT_REFRESH_MS = 15 * 60_000;
+const LOOP_TICK_MS = 2_000;
 
-export class StreamWatcherService {
-  private win: BrowserWindow | null = null;
-  private isDestroying = false;
-  private status: WatcherStatus = {
+export interface StreamWatcherCallbacks {
+  getToken: () => string | null;
+  getUserId: () => string | null;
+  ensureFreshToken: (force: boolean, failedToken?: string | null) => Promise<boolean>;
+  onStatusChange: (status: WatcherStatus) => void;
+  onSessionProgress: (session: DropSessionInfo, channel: LiveChannel) => void;
+  onLog: (level: 'info' | 'success' | 'warn' | 'error', msg: string) => void;
+}
+
+export function createEmptyWatcherStatus(): WatcherStatus {
+  return {
     active: false,
+    channelId: null,
+    streamId: null,
     channelLogin: null,
     channelDisplayName: null,
     streamTitle: null,
     viewersCount: 0,
+    gameId: null,
     gameName: null,
-    previewVisible: false,
-    videoPlaying: false,
-    videoQuality: null,
     startedAt: null,
+    hlsHeartbeatAt: null,
+    hlsStatus: null,
+    beaconHeartbeatAt: null,
+    beaconStatus: null,
   };
-  private readonly onStatusChange: (status: WatcherStatus) => void;
-  private readonly onRenderCrash?: (reason: string) => void;
+}
 
-  constructor(
-    onStatusChange: (status: WatcherStatus) => void,
-    onRenderCrash?: (reason: string) => void,
-  ) {
-    this.onStatusChange = onStatusChange;
-    this.onRenderCrash = onRenderCrash;
+export class StreamWatcherService {
+  private readonly client: TwitchHeadlessClient;
+  private readonly cb: StreamWatcherCallbacks;
+
+  private status: WatcherStatus = createEmptyWatcherStatus();
+  private activeChannel: LiveChannel | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private tickBusy = false;
+  private watchToken = 0;
+
+  private variantUrl: string | null = null;
+  private variantFetchedAt = 0;
+  private lastHlsAt = 0;
+  private lastBeaconAt = 0;
+  private lastSessionAt = 0;
+
+  constructor(client: TwitchHeadlessClient, callbacks: StreamWatcherCallbacks) {
+    this.client = client;
+    this.cb = callbacks;
   }
 
   getStatus(): WatcherStatus {
     return { ...this.status };
   }
 
+  getActiveChannel(): LiveChannel | null {
+    return this.activeChannel ? { ...this.activeChannel } : null;
+  }
+
   private emit(): void {
-    this.onStatusChange(this.getStatus());
+    this.cb.onStatusChange(this.getStatus());
   }
 
-  private ensureWindow(): BrowserWindow {
-    if (this.win && !this.win.isDestroyed()) return this.win;
-
-    const win = new BrowserWindow({
-      width: 900,
-      height: 540,
-      title: 'AutoDrops 시청 미리보기 (음소거 · 160p 백그라운드)',
-      backgroundColor: '#0e0e10',
-      show: false,
-      autoHideMenuBar: true,
-      webPreferences: {
-        partition: TWITCH_PARTITION,
-        preload: path.join(__dirname, '..', 'watcherPreload.js'),
-        backgroundThrottling: false,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-
-    win.webContents.setBackgroundThrottling(false);
-    win.webContents.setAudioMuted(true);
-
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (e, url) => {
-      if (!isAllowedTwitchNavigationUrl(url)) {
-        e.preventDefault();
-      }
-    });
-
-    win.webContents.on('render-process-gone', (_e, details) => {
-      if (this.isDestroying) return;
-      this.status.videoPlaying = false;
-      this.emit();
-      if (!win.isDestroyed()) {
-        win.destroy();
-      }
-      if (this.win === win) {
-        this.win = null;
-      }
-      if (this.status.active) {
-        this.onRenderCrash?.(details.reason || 'crashed');
-      }
-    });
-
-    win.on('close', (e) => {
-      if (!this.isDestroying && this.status.active) {
-        e.preventDefault();
-        win.hide();
-        this.status.previewVisible = false;
-        this.emit();
-      }
-    });
-
-    win.on('show', () => {
-      this.status.previewVisible = true;
-      this.emit();
-    });
-
-    win.on('hide', () => {
-      this.status.previewVisible = false;
-      this.emit();
-    });
-
-    win.webContents.on('dom-ready', () => {
-      if (this.status.active) {
-        void this.injectPlayerOptimization();
-      }
-    });
-
-    this.win = win;
-    return win;
-  }
-
-  private async injectPlayerOptimization(): Promise<void> {
-    if (!this.win || this.win.isDestroyed()) return;
-    try {
-      await this.win.webContents.executeJavaScript(
-        `(() => {
-          try {
-            if (location.origin === 'https://www.twitch.tv') {
-              localStorage.setItem('video-quality', JSON.stringify({ default: '160p30' }));
-              localStorage.setItem('video-muted', JSON.stringify({ default: false }));
-              localStorage.setItem('volume', '0.5');
-              localStorage.setItem('mature', 'true');
-              localStorage.setItem('twilight.chat.isCollapsed', 'true');
-            }
-          } catch {}
-
-          const dismissSelectors = [
-            'button[data-a-target="content-classification-gate-overlay-start-broadcast-button"]',
-            'button[data-a-target="player-overlay-mature-accept"]',
-            'button[data-a-target="consent-banner-accept"]'
-          ];
-          for (const sel of dismissSelectors) {
-            const btn = document.querySelector(sel);
-            if (btn) btn.click();
-          }
-
-          const collapseBtn = document.querySelector('button[data-a-target="right-column__toggle-collapse-btn"]');
-          if (collapseBtn && !document.querySelector('[data-a-target="right-column-chat-bar"]')?.classList?.contains('collapsed')) {
-            const aria = (collapseBtn.getAttribute('aria-label') || '').toLowerCase();
-            if (aria.includes('collapse') || aria.includes('접기')) {
-              collapseBtn.click();
-            }
-          }
-
-          const video = document.querySelector('video');
-          if (video) {
-            video.muted = false;
-            if (video.volume === 0) video.volume = 0.5;
-            if (video.paused) {
-              video.play().catch(() => {});
-            }
-          }
-        })()`,
-        true,
-      );
-    } catch {
-      // Page may still be transitioning
-    }
-  }
-
-  async watchChannel(channel: LiveChannel): Promise<void> {
-    const win = this.ensureWindow();
-    win.webContents.setBackgroundThrottling(false);
-    win.webContents.setAudioMuted(true);
+  watchChannel(channel: LiveChannel): void {
+    this.watchToken += 1;
+    this.activeChannel = { ...channel };
+    this.variantUrl = null;
+    this.variantFetchedAt = 0;
+    this.lastHlsAt = 0;
+    this.lastBeaconAt = 0;
+    this.lastSessionAt = 0;
 
     this.status = {
-      ...this.status,
       active: true,
+      channelId: channel.id,
+      streamId: channel.streamId ?? null,
       channelLogin: channel.login,
       channelDisplayName: channel.displayName,
       streamTitle: channel.title,
       viewersCount: channel.viewersCount,
+      gameId: channel.gameId,
       gameName: channel.gameName,
-      videoPlaying: false,
-      videoQuality: '160p30',
       startedAt: new Date().toISOString(),
+      hlsHeartbeatAt: null,
+      hlsStatus: null,
+      beaconHeartbeatAt: null,
+      beaconStatus: null,
     };
-    win.setTitle(`AutoDrops 시청 중 — ${channel.displayName} (${channel.gameName})`);
     this.emit();
-
-    await win.loadURL(`https://www.twitch.tv/${encodeURIComponent(channel.login)}`);
-    await this.injectPlayerOptimization();
+    this.ensureLoop();
+    void this.runTick(this.watchToken);
   }
 
   updateChannelMetadata(channel: LiveChannel): void {
-    if (!this.status.active) return;
-    if (this.status.channelLogin !== channel.login) return;
+    if (!this.status.active || !this.activeChannel) return;
+    if (this.activeChannel.login !== channel.login) return;
+    this.activeChannel = {
+      ...channel,
+      fromDropsDirectory: this.activeChannel.fromDropsDirectory || channel.fromDropsDirectory,
+    };
+    this.status.channelId = channel.id;
+    this.status.streamId = channel.streamId ?? this.status.streamId;
     this.status.viewersCount = channel.viewersCount;
     this.status.streamTitle = channel.title;
+    this.status.gameId = channel.gameId;
     this.status.gameName = channel.gameName;
     this.emit();
   }
 
-  async checkPlayerHealth(): Promise<{
-    playing: boolean;
-    readyState: number;
-    videoHeight: number;
-  }> {
-    if (!this.win || this.win.isDestroyed() || !this.status.active) {
-      return { playing: false, readyState: 0, videoHeight: 0 };
+  stop(): void {
+    this.watchToken += 1;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
     }
-
-    try {
-      const result = (await this.win.webContents.executeJavaScript(
-        `(() => {
-          const dismissSelectors = [
-            'button[data-a-target="content-classification-gate-overlay-start-broadcast-button"]',
-            'button[data-a-target="player-overlay-mature-accept"]',
-            'button[data-a-target="consent-banner-accept"]'
-          ];
-          for (const sel of dismissSelectors) {
-            const btn = document.querySelector(sel);
-            if (btn) btn.click();
-          }
-
-          const collapseBtn = document.querySelector('button[data-a-target="right-column__toggle-collapse-btn"]');
-          if (collapseBtn && !document.querySelector('[data-a-target="right-column-chat-bar"]')?.classList?.contains('collapsed')) {
-            const aria = (collapseBtn.getAttribute('aria-label') || '').toLowerCase();
-            if (aria.includes('collapse') || aria.includes('접기')) {
-              collapseBtn.click();
-            }
-          }
-
-          const video = document.querySelector('video');
-          if (!video) return { playing: false, readyState: 0, videoHeight: 0 };
-          if (video.muted) video.muted = false;
-          if (video.volume === 0) video.volume = 0.5;
-          if (video.paused) video.play().catch(() => {});
-          return {
-            playing: !video.paused && video.readyState >= 2,
-            readyState: video.readyState || 0,
-            videoHeight: video.videoHeight || 0
-          };
-        })()`,
-        true,
-      )) as { playing: boolean; readyState: number; videoHeight: number };
-
-      this.status.videoPlaying = Boolean(result.playing);
-      this.status.videoQuality =
-        result.videoHeight > 0 ? `${result.videoHeight}p` : '160p30';
-      this.emit();
-      return result;
-    } catch {
-      return { playing: false, readyState: 0, videoHeight: 0 };
-    }
-  }
-
-  setPreviewVisible(visible?: boolean): boolean {
-    if (!this.status.active && visible !== false) {
-      return false;
-    }
-    if (!this.win || this.win.isDestroyed()) {
-      if (!this.status.active) return false;
-    }
-    const win = this.ensureWindow();
-    const next = typeof visible === 'boolean' ? visible : !win.isVisible();
-    if (next) {
-      win.show();
-      win.focus();
-    } else {
-      win.hide();
-    }
-    this.status.previewVisible = next;
-    this.emit();
-    return next;
-  }
-
-  async stop(): Promise<void> {
-    this.status = {
-      active: false,
-      channelLogin: null,
-      channelDisplayName: null,
-      streamTitle: null,
-      viewersCount: 0,
-      gameName: null,
-      previewVisible: false,
-      videoPlaying: false,
-      videoQuality: null,
-      startedAt: null,
-    };
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.hide();
-      try {
-        await this.win.loadURL('about:blank');
-      } catch {
-        // Ignore
-      }
-    }
+    this.activeChannel = null;
+    this.variantUrl = null;
+    this.variantFetchedAt = 0;
+    this.status = createEmptyWatcherStatus();
     this.emit();
   }
 
   destroy(): void {
-    this.isDestroying = true;
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.destroy();
+    this.stop();
+  }
+
+  private ensureLoop(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.runTick(this.watchToken);
+    }, LOOP_TICK_MS);
+  }
+
+  private async fetchVariantWithRefresh(login: string): Promise<string | null> {
+    await this.cb.ensureFreshToken(false);
+    let token = this.cb.getToken();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await this.client.fetchHlsVariantUrl(login, token);
+      } catch (err) {
+        if (err instanceof TwitchAuthError && attempt === 0) {
+          const refreshed = await this.cb.ensureFreshToken(true, token);
+          if (refreshed) {
+            token = this.cb.getToken();
+            continue;
+          }
+        }
+        throw err;
+      }
     }
-    this.win = null;
+    return null;
+  }
+
+  private async runTick(tokenId: number): Promise<void> {
+    if (this.tickBusy) return;
+    if (tokenId !== this.watchToken || !this.activeChannel || !this.status.active) return;
+
+    this.tickBusy = true;
+    const ch = this.activeChannel;
+    const now = Date.now();
+    try {
+      // 1) Multi-chunk 160p30 HLS HEAD heartbeat (every 20s)
+      if (now - this.lastHlsAt >= HLS_INTERVAL_MS) {
+        this.lastHlsAt = now;
+        try {
+          if (!this.variantUrl || now - this.variantFetchedAt >= VARIANT_REFRESH_MS) {
+            const vUrl = await this.fetchVariantWithRefresh(ch.login);
+            if (tokenId !== this.watchToken) return;
+            if (vUrl) {
+              this.variantUrl = vUrl;
+              this.variantFetchedAt = now;
+            } else {
+              this.variantUrl = null;
+              this.status.hlsStatus = 'NO_STREAM';
+              this.cb.onLog('warn', `HLS 재생목록을 가져오지 못했습니다 (${ch.login})`);
+              this.emit();
+            }
+          }
+          if (this.variantUrl) {
+            let res = await this.client.sendHlsHeadHeartbeat(this.variantUrl);
+            if (tokenId !== this.watchToken) return;
+            if (!res.ok) {
+              const vUrl = await this.fetchVariantWithRefresh(ch.login);
+              if (tokenId !== this.watchToken) return;
+              if (vUrl) {
+                this.variantUrl = vUrl;
+                this.variantFetchedAt = now;
+                res = await this.client.sendHlsHeadHeartbeat(this.variantUrl);
+                if (tokenId !== this.watchToken) return;
+              } else {
+                this.variantUrl = null;
+              }
+            }
+            if (res.ok) {
+              this.status.hlsHeartbeatAt = new Date().toISOString();
+            }
+            this.status.hlsStatus =
+              res.totalCount > 0
+                ? `HTTP ${res.status || 0} (${res.okCount}/${res.totalCount})`
+                : res.status
+                  ? `HTTP ${res.status}`
+                  : 'FAIL';
+            this.emit();
+          }
+        } catch (err) {
+          if (tokenId !== this.watchToken) return;
+          this.variantUrl = null;
+          this.status.hlsStatus = 'ERR';
+          this.cb.onLog('warn', `HLS HEAD 하트비트 오류: ${String(err)}`);
+          this.emit();
+        }
+      }
+
+      if (tokenId !== this.watchToken) return;
+
+      // 2) Full minute-watched telemetry: GQL sendSpadeEvents + beacon.twitch.tv/track (every 59s)
+      if (now - this.lastBeaconAt >= BEACON_INTERVAL_MS) {
+        this.lastBeaconAt = now;
+        const userId = this.cb.getUserId();
+        const streamId = ch.streamId ?? '';
+        const broadcasterId = ch.id;
+        if (!userId || !streamId || !broadcasterId) {
+          this.status.beaconStatus = 'NO_IDS';
+          this.cb.onLog('warn', `Beacon 전송 생략: 필수 ID 누락 (${ch.login})`);
+          this.emit();
+        } else {
+          try {
+            await this.cb.ensureFreshToken(false);
+            const authToken = this.cb.getToken();
+            const res = await this.client.sendMinuteWatchedBeacon({
+              login: ch.login,
+              streamId,
+              broadcasterId,
+              userId,
+              gameName: ch.gameName,
+              gameId: ch.gameId,
+              token: authToken,
+            });
+            if (tokenId !== this.watchToken) return;
+            if (res.ok) {
+              this.status.beaconHeartbeatAt = new Date().toISOString();
+            } else {
+              this.cb.onLog(
+                'warn',
+                `Beacon 전송 응답 비정상: ${res.label} (HTTP ${res.status})`,
+              );
+            }
+            this.status.beaconStatus = res.label || `HTTP ${res.status}`;
+            this.emit();
+          } catch (err) {
+            if (tokenId !== this.watchToken) return;
+            if (err instanceof TwitchAuthError) {
+              await this.cb.ensureFreshToken(true, this.cb.getToken());
+            } else {
+              this.status.beaconStatus = 'ERR';
+              this.cb.onLog('warn', `Beacon 하트비트 오류: ${String(err)}`);
+              this.emit();
+            }
+          }
+        }
+      }
+
+      if (tokenId !== this.watchToken) return;
+
+      // 3) Real-time dropCurrentSession poll (every 30s)
+      if (now - this.lastSessionAt >= SESSION_INTERVAL_MS) {
+        this.lastSessionAt = now;
+        try {
+          const authToken = this.cb.getToken();
+          if (authToken && ch.id) {
+            const session = await this.client.fetchCurrentDropSession(authToken, ch.id);
+            if (tokenId !== this.watchToken) return;
+            if (session) {
+              this.cb.onSessionProgress(session, ch);
+            }
+          }
+        } catch (err) {
+          if (err instanceof TwitchAuthError) {
+            await this.cb.ensureFreshToken(true, this.cb.getToken());
+          }
+        }
+      }
+    } finally {
+      this.tickBusy = false;
+    }
   }
 }

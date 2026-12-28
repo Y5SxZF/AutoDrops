@@ -63,7 +63,7 @@ export function Sidebar({
           {!isRunning
             ? '엔진 대기 중'
             : snapshot.miner.phase === 'watching'
-              ? '백그라운드 시청 중'
+              ? '무영상 적립 중'
               : snapshot.miner.phase === 'claiming'
                 ? '보상 자동 수령 중'
                 : snapshot.miner.phase === 'waiting_for_campaign'
@@ -176,7 +176,7 @@ export function Sidebar({
             </div>
             <button type="button" className="btn btn-twitch" onClick={onLogin}>
               <LogIn size={15} />
-              <span>Twitch 로그인</span>
+              <span>Twitch 기기 로그인</span>
             </button>
           </>
         )}

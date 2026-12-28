@@ -1119,3 +1119,22 @@ dialog.detail-dialog[open] {
 .toast-close:hover {
   opacity: 1;
 }
+
+.code-big {
+  font-size: 32px;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  text-align: center;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: #0a0e16;
+  border: 1px solid var(--twitch-border);
+  color: #e9d5ff;
+}
+
+.details-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgb(255 255 255 / 0.02);
+}
