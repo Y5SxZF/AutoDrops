@@ -29,6 +29,7 @@ from autodrops_router import (
     make_handler,
     merge_campaigns,
     normalize_drop,
+    parse_hls_all_segments,
     parse_hls_last_segment,
     parse_hls_lowest_variant,
     parse_port,
@@ -197,6 +198,111 @@ chunks/seg-2.ts
             parse_hls_last_segment(rel_media, base_url="https://cdn.hls.ttvnw.net/live/index.m3u8"),
             "https://cdn.hls.ttvnw.net/live/chunks/seg-2.ts",
         )
+        self.assertEqual(
+            parse_hls_all_segments(rel_media, base_url="https://cdn.hls.ttvnw.net/live/index.m3u8"),
+            [
+                "https://cdn.hls.ttvnw.net/live/seg-1.ts",
+                "https://cdn.hls.ttvnw.net/live/chunks/seg-2.ts",
+            ],
+        )
+
+    def test_hls_multi_chunk_head_and_no_audio_only(self):
+        client = TwitchHeadlessClient()
+        captured_urls = []
+
+        def fake_gql(query=None, variables=None, token=None, body_override=None):
+            return {"data": {"streamPlaybackAccessToken": {"value": "tokval", "signature": "sigval"}}}
+
+        def fake_http(url, headers=None, timeout=10.0, **kwargs):
+            captured_urls.append(url)
+            if "usher.ttvnw.net" in url:
+                return 200, (
+                    "#EXTM3U\n"
+                    "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n"
+                    "https://playlist.ttvnw.net/1080p.m3u8\n"
+                    "#EXT-X-STREAM-INF:BANDWIDTH=216000,RESOLUTION=284x160\n"
+                    "https://playlist.ttvnw.net/160p.m3u8\n"
+                )
+            return 200, (
+                "#EXTM3U\n"
+                "#EXTINF:2.0,\nhttps://cdn.example.net/seg-1.ts\n"
+                "#EXTINF:2.0,\nhttps://cdn.example.net/seg-2.ts\n"
+                "#EXTINF:2.0,\nhttps://cdn.example.net/seg-3.ts\n"
+            )
+
+        head_paths = []
+
+        class FakeResp:
+            status = 200
+            def read(self):
+                return b""
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=8.0, context=None):
+                self.host = host
+            def request(self, method, path, headers=None):
+                self.assert_method = method
+                head_paths.append((method, self.host, path))
+            def getresponse(self):
+                return FakeResp()
+            def close(self):
+                pass
+
+        with patch.object(client, "gql", side_effect=fake_gql), patch.object(
+            client, "_http", side_effect=fake_http
+        ), patch("autodrops_router.http.client.HTTPSConnection", FakeConn):
+            v_url = client.fetch_hls_variant_url("pestily", "tok")
+            self.assertEqual(v_url, "https://playlist.ttvnw.net/160p.m3u8")
+            self.assertNotIn("allow_audio_only", captured_urls[0])
+
+            ok, st, ok_cnt, tot_cnt = client.send_hls_head_heartbeat(v_url)
+            self.assertTrue(ok)
+            self.assertEqual(st, 200)
+            self.assertEqual((ok_cnt, tot_cnt), (3, 3))
+            self.assertEqual(
+                head_paths,
+                [
+                    ("HEAD", "cdn.example.net", "/seg-1.ts"),
+                    ("HEAD", "cdn.example.net", "/seg-2.ts"),
+                    ("HEAD", "cdn.example.net", "/seg-3.ts"),
+                ],
+            )
+
+    def test_minute_watched_gql_send_spade_events_and_drop_session(self):
+        client = TwitchHeadlessClient()
+        captured_gql = []
+
+        def fake_gql(query=None, variables=None, token=None, body_override=None):
+            captured_gql.append((query, variables, token))
+            if query and "sendSpadeEvents" in query:
+                return {"data": {"sendSpadeEvents": {"statusCode": 204}}}
+            if query and "dropCurrentSession" in query:
+                return {
+                    "data": {
+                        "currentUser": {
+                            "dropCurrentSession": {
+                                "currentMinutesWatched": 197,
+                                "dropID": "free-1",
+                                "channel": {"id": "123"},
+                            }
+                        }
+                    }
+                }
+            return {}
+
+        with patch.object(client, "gql", side_effect=fake_gql), patch.object(
+            client, "discover_beacon_urls", return_value=["https://beacon.twitch.tv/track"]
+        ), patch.object(client, "_http", return_value=(204, "")):
+            ok, st, label = client.send_minute_watched_beacon(
+                "pestily", "999", "123", "456", game_name="Escape from Tarkov", game_id="491931", token="tok"
+            )
+            self.assertTrue(ok)
+            self.assertEqual(st, 204)
+            self.assertEqual(label, "gql:204+beacon:204")
+            self.assertTrue(any("sendSpadeEvents" in (q or "") for q, _, _ in captured_gql))
+
+            sess = client.fetch_current_drop_session("tok", "123")
+            self.assertEqual(sess, {"dropID": "free-1", "currentMinutesWatched": 197, "channelID": "123"})
 
     def test_quick_sync_preserves_acl_nulls_and_preview(self):
         with tempfile.TemporaryDirectory() as td:
@@ -453,6 +559,9 @@ chunks/seg-2.ts
         self.assertFalse(
             is_watchdog_channel_valid({**live_ok, "verifiedCampaignIds": ["other-camp"]}, camp, DEFAULT_SETTINGS)
         )
+        # Non-English DROPS_ENABLED directory streams may omit freeform "DropsEnabled" tag
+        intl_stream = {**live_ok, "dropsEnabled": False, "fromDropsDirectory": True, "verifiedCampaignIds": ["sub-camp"]}
+        self.assertTrue(is_watchdog_channel_valid(intl_stream, camp, DEFAULT_SETTINGS))
         empty_gid_camp = {**camp, "game": {"id": "", "name": "", "displayName": ""}}
         self.assertFalse(
             is_watchdog_channel_valid({**live_ok, "gameId": "", "gameName": ""}, empty_gid_camp, DEFAULT_SETTINGS)
@@ -735,7 +844,7 @@ chunks/seg-2.ts
             self.assertEqual(refresh_attempts, 2)
             self.assertEqual(daemon.access_token, "fresh-tok")
             self.assertTrue(waits)
-            mock_sync.assert_called_once_with(quick=False)
+            mock_sync.assert_called_once_with(quick=False, claim_after=True)
             daemon.shutdown()
 
     def test_merge_existing_acl_beats_stale_public(self):

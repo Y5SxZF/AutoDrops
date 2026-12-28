@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import http.client
 import http.server
 import ipaddress
 import json
@@ -25,7 +26,14 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+try:
+    import gzip
+except ImportError:  # pragma: no cover
+    gzip = None  # type: ignore[assignment]
+
 TWITCH_TV_CLIENT_ID = "ue6666qo983tsx6so1t0vnawi233wa"
+TWITCH_TV_ORIGIN = "https://android.tv.twitch.tv"
+CLAIM_DROP_PERSISTED_HASH = "a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930"
 TWITCH_GQL_URL = "https://gql.twitch.tv/gql"
 TWITCH_DEVICE_URL = "https://id.twitch.tv/oauth2/device"
 TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
@@ -221,6 +229,22 @@ CAMPAIGN_DETAILS_QUERY = """query AutoDropsCampaignDetails($login: String!, $cam
 CLAIM_DROP_MUTATION = """mutation ClaimDrop($input: ClaimDropRewardsInput!) {
   claimDropRewards(input: $input) {
     status
+  }
+}"""
+
+SEND_SPADE_EVENTS_MUTATION = """mutation SendEvents($input: SendSpadeEventsInput!) {
+  sendSpadeEvents(input: $input) {
+    statusCode
+  }
+}"""
+
+DROP_CURRENT_SESSION_QUERY = """query DropCurrentSession($channelID: ID!) {
+  currentUser {
+    dropCurrentSession(channelID: $channelID) {
+      currentMinutesWatched
+      dropID
+      channel { id }
+    }
   }
 }"""
 
@@ -785,7 +809,7 @@ def rank_eligible_channels(
         if has_acl:
             if (str(ch.get("id") or "") not in acl_ids) and (login not in acl_logins):
                 continue
-        elif not ch.get("dropsEnabled", False):
+        elif not (ch.get("dropsEnabled", False) or ch.get("fromDropsDirectory", False)):
             continue
         eligible.append(ch)
 
@@ -833,12 +857,12 @@ def is_watchdog_channel_valid(
         in_acl = (str(live.get("id") or "") in acl_ids) or (login in acl_logins)
         if not in_acl:
             return False
-    elif not live.get("dropsEnabled", False):
+    elif not (live.get("dropsEnabled", False) or live.get("fromDropsDirectory", False)):
         return False
 
     verified_ids = live.get("verifiedCampaignIds")
     if isinstance(verified_ids, list) and verified_ids:
-        if str(campaign.get("id") or "") not in verified_ids:
+        if str(campaign.get("id") or "") not in verified_ids and not live.get("fromDropsDirectory", False):
             return False
     return True
 
@@ -882,13 +906,19 @@ def parse_hls_lowest_variant(master_m3u8: str, base_url: Optional[str] = None) -
     return variants[0][1]
 
 
-def parse_hls_last_segment(media_m3u8: str, base_url: Optional[str] = None) -> Optional[str]:
-    """Return the latest segment URL from an HLS media playlist."""
+def parse_hls_all_segments(media_m3u8: str, base_url: Optional[str] = None) -> List[str]:
+    """Return all segment URLs from an HLS media playlist resolved against base_url."""
     segs: List[str] = []
     for ln in media_m3u8.splitlines():
         resolved = _resolve_hls_uri(ln, base_url)
         if resolved:
             segs.append(resolved)
+    return segs
+
+
+def parse_hls_last_segment(media_m3u8: str, base_url: Optional[str] = None) -> Optional[str]:
+    """Return the latest segment URL from an HLS media playlist."""
+    segs = parse_hls_all_segments(media_m3u8, base_url=base_url)
     return segs[-1] if segs else None
 
 
@@ -991,6 +1021,8 @@ class TwitchHeadlessClient:
         self._beacon_cache_ttl: float = 0.0
         self._beacon_consecutive_failures: int = 0
         self._beacon_lock = threading.Lock()
+        self.client_session_id: str = "".join(random.choices("0123456789abcdef", k=16))
+        self.device_id: str = "".join(random.choices("0123456789abcdef", k=32))
 
     def _http(
         self,
@@ -1115,19 +1147,27 @@ class TwitchHeadlessClient:
 
     def gql(
         self,
-        query: str,
+        query: Optional[str] = None,
         variables: Optional[Dict[str, Any]] = None,
         token: Optional[str] = None,
+        body_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         headers = {
             "Client-Id": TWITCH_TV_CLIENT_ID,
+            "Client-Session-Id": self.client_session_id,
+            "X-Device-Id": self.device_id,
+            "Origin": TWITCH_TV_ORIGIN,
+            "Referer": TWITCH_TV_ORIGIN,
             "Content-Type": "application/json",
         }
         if token:
             headers["Authorization"] = f"OAuth {token}"
-        payload: Dict[str, Any] = {"query": query}
-        if variables is not None:
-            payload["variables"] = variables
+        if body_override is not None:
+            payload = body_override
+        else:
+            payload = {"query": query}
+            if variables is not None:
+                payload["variables"] = variables
         status, text = self._http(
             TWITCH_GQL_URL,
             method="POST",
@@ -1170,6 +1210,7 @@ class TwitchHeadlessClient:
                     "gameId": str(game.get("id") or ""),
                     "gameName": str(game.get("displayName") or game.get("name") or game_name),
                     "dropsEnabled": True,
+                    "fromDropsDirectory": True,
                 }
             )
         return streams
@@ -1203,9 +1244,9 @@ class TwitchHeadlessClient:
         return out
 
     def fetch_channel_live_and_campaigns(
-        self, login: str
+        self, login: str, token: Optional[str] = None
     ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-        res = self.gql(CHANNEL_LIVE_AND_DROPS_QUERY, {"login": login.lower()})
+        res = self.gql(CHANNEL_LIVE_AND_DROPS_QUERY, {"login": login.lower()}, token=token)
         data = res.get("data") or {}
         u = data.get("user")
         ch_data = data.get("channel") or {}
@@ -1348,12 +1389,32 @@ class TwitchHeadlessClient:
         return user, inv_in_prog, ged_list
 
     def claim_drop(self, token: str, drop_instance_id: str) -> Dict[str, Any]:
-        res = self.gql(
-            CLAIM_DROP_MUTATION,
-            {"input": {"dropInstanceID": drop_instance_id}},
-            token=token,
-        )
+        # Try Twitch persisted query first (matches official Drops client), fall back to raw mutation
+        res: Dict[str, Any] = {}
+        persisted_body = {
+            "operationName": "DropsPage_ClaimDropRewards",
+            "variables": {"input": {"dropInstanceID": drop_instance_id}},
+            "extensions": {
+                "persistedQuery": {"version": 1, "sha256Hash": CLAIM_DROP_PERSISTED_HASH}
+            },
+        }
+        try:
+            res = self.gql(body_override=persisted_body, token=token)
+        except TwitchAuthError:
+            raise
+        except Exception:
+            res = {}
+
+        errs_str = str(res.get("errors") or "").lower()
         status = ((res.get("data") or {}).get("claimDropRewards") or {}).get("status")
+        if not status and (not res or "persistedquerynotfound" in errs_str or "error" in errs_str):
+            res = self.gql(
+                CLAIM_DROP_MUTATION,
+                {"input": {"dropInstanceID": drop_instance_id}},
+                token=token,
+            )
+            status = ((res.get("data") or {}).get("claimDropRewards") or {}).get("status")
+
         if status == "ELIGIBLE_FOR_ALL":
             return {"ok": True, "status": status, "message": "드롭스 자동 수령 완료!"}
         if status == "DROP_INSTANCE_ALREADY_CLAIMED":
@@ -1371,6 +1432,25 @@ class TwitchHeadlessClient:
             "status": status,
             "permanent": permanent,
             "message": f"수령 실패: {err_msg}",
+        }
+
+    def fetch_current_drop_session(
+        self, token: str, channel_id: str
+    ) -> Optional[Dict[str, Any]]:
+        if not token or not channel_id:
+            return None
+        res = self.gql(DROP_CURRENT_SESSION_QUERY, {"channelID": str(channel_id)}, token=token)
+        session_data = ((res.get("data") or {}).get("currentUser") or {}).get("dropCurrentSession")
+        if not isinstance(session_data, dict):
+            return None
+        drop_id = session_data.get("dropID")
+        if not drop_id:
+            return None
+        ch_obj = session_data.get("channel") if isinstance(session_data.get("channel"), dict) else {}
+        return {
+            "dropID": str(drop_id),
+            "currentMinutesWatched": _safe_int(session_data.get("currentMinutesWatched"), 0),
+            "channelID": str(ch_obj.get("id") or channel_id),
         }
 
     def invalidate_beacon_cache(self) -> None:
@@ -1432,11 +1512,9 @@ class TwitchHeadlessClient:
         pat = (res.get("data") or {}).get("streamPlaybackAccessToken")
         if not pat or not pat.get("value") or not pat.get("signature"):
             return None
+        # Do NOT pass allow_audio_only=true: selecting 160p30 video segments ensures Twitch counts Drops watch time
         params = urllib.parse.urlencode(
             {
-                "allow_source": "true",
-                "allow_audio_only": "true",
-                "p": random.randint(100000, 999999),
                 "sig": pat["signature"],
                 "token": pat["value"],
             }
@@ -1445,17 +1523,83 @@ class TwitchHeadlessClient:
         status, master = self._http(usher_url, timeout=10.0)
         if status != 200:
             return None
+        try:
+            err_json = json.loads(master)
+        except json.JSONDecodeError:
+            err_json = None
+        if err_json is not None:
+            return None
         return parse_hls_lowest_variant(master, base_url=usher_url)
 
-    def send_hls_head_heartbeat(self, variant_url: str) -> Tuple[bool, int]:
-        st, media = self._http(variant_url, timeout=10.0)
+    def send_hls_head_heartbeat(self, variant_url: str) -> Tuple[bool, int, int, int]:
+        st, media = self._http(variant_url, headers={"Connection": "close"}, timeout=10.0)
         if st != 200:
-            return False, st
-        seg_url = parse_hls_last_segment(media, base_url=variant_url)
-        if not seg_url:
-            return False, 0
-        hst, _ = self._http(seg_url, method="HEAD", timeout=8.0)
-        return (200 <= hst < 300), hst
+            return False, st, 0, 0
+        # Handle Twitch JSON error wrapped inside playlist response
+        cleaned = re.sub(r'"url": ?".+}",', "", media)
+        try:
+            err_json = json.loads(cleaned)
+        except json.JSONDecodeError:
+            err_json = None
+        if err_json is not None:
+            return False, 0, 0, 0
+
+        chunks = parse_hls_all_segments(media, base_url=variant_url)
+        if not chunks:
+            return False, 0, 0, 0
+
+        # Reuse keep-alive HTTPSConnection per host to HEAD all ~15 chunks rapidly with 0 video bytes downloaded
+        conns: Dict[Tuple[str, str, int], http.client.HTTPConnection] = {}
+        ok_count = 0
+        last_status = 0
+        try:
+            for seg_url in chunks:
+                parsed = urllib.parse.urlparse(seg_url)
+                scheme = parsed.scheme.lower()
+                host = parsed.hostname
+                if scheme not in ("http", "https") or not host:
+                    continue
+                port = parsed.port or (443 if scheme == "https" else 80)
+                path = parsed.path or "/"
+                if parsed.query:
+                    path = f"{path}?{parsed.query}"
+                key = (scheme, host, port)
+                req_headers = {"User-Agent": BROWSER_UA, "Connection": "keep-alive"}
+
+                for attempt in range(2):
+                    conn = conns.get(key)
+                    if conn is None:
+                        if scheme == "https":
+                            conn = http.client.HTTPSConnection(host, port, timeout=8.0, context=self.ssl_ctx)
+                        else:
+                            conn = http.client.HTTPConnection(host, port, timeout=8.0)
+                        conns[key] = conn
+                    try:
+                        conn.request("HEAD", path, headers=req_headers)
+                        resp = conn.getresponse()
+                        resp.read()
+                        hst = int(resp.status)
+                        last_status = hst
+                        if 200 <= hst < 300:
+                            ok_count += 1
+                        break
+                    except (http.client.HTTPException, OSError):
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conns.pop(key, None)
+                        if attempt == 1:
+                            last_status = 0
+        finally:
+            for conn in conns.values():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        total = len(chunks)
+        return (total > 0 and ok_count == total), last_status, ok_count, total
 
     def send_minute_watched_beacon(
         self,
@@ -1463,6 +1607,9 @@ class TwitchHeadlessClient:
         stream_id: str,
         broadcaster_id: str,
         user_id: str,
+        game_name: str = "",
+        game_id: str = "",
+        token: Optional[str] = None,
     ) -> Tuple[bool, int, str]:
         if not (login and stream_id and broadcaster_id and user_id):
             return False, 0, ""
@@ -1474,21 +1621,50 @@ class TwitchHeadlessClient:
                     "broadcast_id": str(stream_id),
                     "channel_id": str(broadcaster_id),
                     "channel": str(login).lower(),
+                    "client_time": now_iso(),
+                    "game": str(game_name or ""),
+                    "game_id": str(game_id or ""),
                     "hidden": False,
+                    "is_live": True,
                     "live": True,
                     "location": "channel",
                     "logged_in": True,
+                    "minutes_logged": 1,
                     "muted": False,
                     "player": "site",
                     "user_id": uid_val,
                 },
             }
         ]
-        b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        minified = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+        gql_ok = False
+        gql_status = 0
+        if token and gzip is not None:
+            try:
+                g64 = base64.b64encode(gzip.compress(minified)).decode("ascii")
+                g_res = self.gql(
+                    SEND_SPADE_EVENTS_MUTATION,
+                    {"input": {"data": g64}},
+                    token=token,
+                )
+                sc = _safe_int(
+                    ((g_res.get("data") or {}).get("sendSpadeEvents") or {}).get("statusCode"), 0
+                )
+                gql_status = sc
+                if sc == 204:
+                    gql_ok = True
+            except TwitchAuthError:
+                raise
+            except Exception:
+                gql_status = 0
+
+        b64 = base64.b64encode(minified).decode("ascii")
         body = urllib.parse.urlencode({"data": b64}).encode("utf-8")
 
         urls = self.discover_beacon_urls(login)
-        last_status = 0
+        beacon_ok = False
+        beacon_status = 0
         last_url = urls[0] if urls else DEFAULT_BEACON_URLS[0]
         for url in urls:
             last_url = url
@@ -1500,21 +1676,29 @@ class TwitchHeadlessClient:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     timeout=8.0,
                 )
-                last_status = st
+                beacon_status = st
                 if 200 <= st < 300:
+                    beacon_ok = True
                     with self._beacon_lock:
                         self._beacon_consecutive_failures = 0
-                    return True, st, url
+                    break
             except Exception:
                 continue
 
-        with self._beacon_lock:
-            self._beacon_consecutive_failures += 1
-            if self._beacon_consecutive_failures >= 3:
-                self._beacon_cache_ts = 0.0
-                self._beacon_cache_ttl = 0.0
-                self._beacon_consecutive_failures = 0
-        return False, last_status, last_url
+        if not beacon_ok:
+            with self._beacon_lock:
+                self._beacon_consecutive_failures += 1
+                if self._beacon_consecutive_failures >= 3:
+                    self._beacon_cache_ts = 0.0
+                    self._beacon_cache_ttl = 0.0
+                    self._beacon_consecutive_failures = 0
+
+        if gql_ok and beacon_ok:
+            return True, 204, f"gql:{gql_status}+beacon:{beacon_status}"
+        if gql_ok:
+            return True, gql_status, f"gql:{gql_status}"
+        host_short = urllib.parse.urlparse(last_url).hostname or "beacon"
+        return beacon_ok, beacon_status, f"{host_short}:{beacon_status}"
 
 
 # ---------------------------------------------------------------------------
@@ -1720,7 +1904,7 @@ class RouterMinerDaemon:
                 with self.lock:
                     user_disp = self.user.get("displayName") if isinstance(self.user, dict) else None
                 self.add_log("success", f"저장된 Twitch 세션 확인: {user_disp or '연결됨'}")
-                self.sync_now(quick=False)
+                self.sync_now(quick=False, claim_after=True)
                 if auto_start and not self._stop_event.is_set():
                     self.start_mining()
                 return
@@ -1964,7 +2148,7 @@ class RouterMinerDaemon:
             }
         self._persist()
         self.add_log("success", f"Twitch 계정 로그인 완료: {user.get('login') if user else 'connected'}")
-        self.sync_now(quick=False)
+        self.sync_now(quick=False, claim_after=True)
 
     def logout(self) -> None:
         self.stop_mining()
@@ -1987,24 +2171,29 @@ class RouterMinerDaemon:
             if self.is_syncing:
                 return {"ok": True, "alreadySyncing": True}
             self.is_syncing = True
+
+        def _bg() -> None:
+            res = self._run_sync_internal(quick=False)
+            if res.get("ok"):
+                self._claim_ready_drops()
+
         try:
-            threading.Thread(
-                target=self._run_sync_internal,
-                kwargs={"quick": False},
-                daemon=True,
-            ).start()
+            threading.Thread(target=_bg, daemon=True).start()
         except Exception:
             with self.lock:
                 self.is_syncing = False
             raise
         return {"ok": True}
 
-    def sync_now(self, quick: bool = False) -> Dict[str, Any]:
+    def sync_now(self, quick: bool = False, claim_after: bool = False) -> Dict[str, Any]:
         with self.lock:
             if self.is_syncing:
                 return {"ok": True, "alreadySyncing": True, "message": "이미 동기화 중입니다."}
             self.is_syncing = True
-        return self._run_sync_internal(quick=quick)
+        res = self._run_sync_internal(quick=quick)
+        if claim_after and res.get("ok"):
+            self._claim_ready_drops()
+        return res
 
     def _run_sync_internal(self, quick: bool = False) -> Dict[str, Any]:
         with self.lock:
@@ -2395,19 +2584,25 @@ class RouterMinerDaemon:
             self.add_log("warn", f"라이브 채널 조회 실패 ({camp['game']['name']}): {e}")
 
         ranked = rank_eligible_channels(candidates, camp, settings_snap, cooldowns_snap, time.time())
+        auth_token = self._get_token()
         chosen: Optional[Dict[str, Any]] = None
         fallback_verified: Optional[Dict[str, Any]] = None
         for cand in ranked[:6]:
             if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
                 return False, False
             try:
-                live, raw_camps = self.client.fetch_channel_live_and_campaigns(cand["login"])
-                if live and is_watchdog_channel_valid(live, camp, settings_snap):
-                    if any(str(rc.get("id")) == camp["id"] for rc in raw_camps):
-                        chosen = live
-                        break
-                    if fallback_verified is None:
-                        fallback_verified = live
+                live, raw_camps = self.client.fetch_channel_live_and_campaigns(
+                    cand["login"], token=auth_token
+                )
+                if live:
+                    if cand.get("fromDropsDirectory"):
+                        live["fromDropsDirectory"] = True
+                    if is_watchdog_channel_valid(live, camp, settings_snap):
+                        if any(str(rc.get("id")) == camp["id"] for rc in raw_camps):
+                            chosen = live
+                            break
+                        if fallback_verified is None:
+                            fallback_verified = live
             except Exception:
                 continue
 
@@ -2458,6 +2653,7 @@ class RouterMinerDaemon:
         variant_fetched_at = 0.0
         last_hls_ts = 0.0
         last_beacon_ts = 0.0
+        last_session_ts = 0.0
         last_watchdog_ts = 0.0
         last_sync_ts = 0.0
         sync_cycle = 0
@@ -2589,7 +2785,12 @@ class RouterMinerDaemon:
                     if phase == "watching" and ch and (now - last_watchdog_ts >= 30):
                         last_watchdog_ts = now
                         try:
-                            live, _ = self.client.fetch_channel_live_and_campaigns(ch["login"])
+                            auth_token = self._get_token()
+                            live, _ = self.client.fetch_channel_live_and_campaigns(
+                                ch["login"], token=auth_token
+                            )
+                            if live and ch.get("fromDropsDirectory"):
+                                live["fromDropsDirectory"] = True
                             with self.lock:
                                 camp = next((c for c in self.campaigns if c["id"] == cur_camp_id), None)
                             if not is_watchdog_channel_valid(live, camp, settings_snap):
@@ -2602,6 +2803,7 @@ class RouterMinerDaemon:
                                     variant_fetched_at = 0.0
                                     last_hls_ts = 0.0
                                     last_beacon_ts = 0.0
+                                    last_session_ts = 0.0
                                     last_progress_ts = time.time()
                                 continue
                             with self.lock:
@@ -2614,7 +2816,7 @@ class RouterMinerDaemon:
                     if not _is_active():
                         break
 
-                    # 3) HLS HEAD Heartbeat (every 20s)
+                    # 3) Multi-chunk 160p30 HLS HEAD Heartbeat (every 20s)
                     if phase == "watching" and ch and (now - last_hls_ts >= 20):
                         last_hls_ts = now
                         try:
@@ -2630,20 +2832,23 @@ class RouterMinerDaemon:
                                             self.miner["hlsStatus"] = "NO_STREAM"
                                     self.add_log("warn", f"HLS 재생목록을 가져오지 못했습니다 ({ch['login']})")
                             if variant_url:
-                                ok, hst = self.client.send_hls_head_heartbeat(variant_url)
+                                ok, hst, ok_cnt, tot_cnt = self.client.send_hls_head_heartbeat(variant_url)
                                 if not ok:
                                     v_url = self._fetch_hls_variant_with_refresh(ch["login"])
                                     if v_url:
                                         variant_url = v_url
                                         variant_fetched_at = now
-                                        ok, hst = self.client.send_hls_head_heartbeat(variant_url)
+                                        ok, hst, ok_cnt, tot_cnt = self.client.send_hls_head_heartbeat(variant_url)
                                     else:
                                         variant_url = None
                                 with self.lock:
                                     if _is_active():
                                         if ok:
                                             self.miner["hlsHeartbeatAt"] = now_iso()
-                                        self.miner["hlsStatus"] = f"HTTP {hst}" if hst else "FAIL"
+                                        if tot_cnt > 0:
+                                            self.miner["hlsStatus"] = f"HTTP {hst or 0} ({ok_cnt}/{tot_cnt})"
+                                        else:
+                                            self.miner["hlsStatus"] = f"HTTP {hst}" if hst else "FAIL"
                         except Exception as e:
                             variant_url = None
                             with self.lock:
@@ -2654,7 +2859,7 @@ class RouterMinerDaemon:
                     if not _is_active():
                         break
 
-                    # 4) Minute-Watched Beacon (every 59s)
+                    # 4) Minute-Watched GQL sendSpadeEvents + Beacon (every 59s)
                     if phase == "watching" and ch and (now - last_beacon_ts >= 59):
                         last_beacon_ts = now
                         stream_id = str(ch.get("streamId") or "")
@@ -2666,22 +2871,75 @@ class RouterMinerDaemon:
                             self.add_log("warn", f"Beacon 전송 생략: 필수 ID 누락 ({ch.get('login')})")
                         else:
                             try:
-                                ok, bst, burl = self.client.send_minute_watched_beacon(
-                                    ch["login"], stream_id, broadcaster_id, user_id
+                                self._refresh_token_if_needed(force=False)
+                                auth_token = self._get_token()
+                                ok, bst, label = self.client.send_minute_watched_beacon(
+                                    ch["login"],
+                                    stream_id,
+                                    broadcaster_id,
+                                    user_id,
+                                    game_name=str(ch.get("gameName") or ""),
+                                    game_id=str(ch.get("gameId") or ""),
+                                    token=auth_token,
                                 )
-                                host_short = urllib.parse.urlparse(burl).hostname or "beacon"
                                 with self.lock:
                                     if _is_active():
                                         if ok:
                                             self.miner["beaconHeartbeatAt"] = now_iso()
-                                        self.miner["beaconStatus"] = f"{host_short} ({bst})"
+                                        self.miner["beaconStatus"] = label or f"HTTP {bst}"
                                 if not ok:
-                                    self.add_log("warn", f"Beacon 전송 응답 비정상: {host_short} HTTP {bst}")
+                                    self.add_log("warn", f"Beacon 전송 응답 비정상: {label} (HTTP {bst})")
                             except Exception as e:
                                 with self.lock:
                                     if _is_active():
                                         self.miner["beaconStatus"] = "ERR"
                                 self.add_log("warn", f"Beacon 하트비트 오류: {e}")
+
+                    if not _is_active():
+                        break
+
+                    # 5) Real-time dropCurrentSession progress poll (every 30s)
+                    if phase == "watching" and ch and (now - last_session_ts >= 30):
+                        last_session_ts = now
+                        try:
+                            auth_token = self._get_token()
+                            if auth_token and ch.get("id"):
+                                sess = self.client.fetch_current_drop_session(auth_token, str(ch["id"]))
+                                if sess:
+                                    s_drop_id = sess["dropID"]
+                                    s_min = sess["currentMinutesWatched"]
+                                    trigger_sync = False
+                                    logged_msg: Optional[str] = None
+                                    with self.lock:
+                                        if _is_active():
+                                            for c in self.campaigns:
+                                                if c.get("status") != "ACTIVE":
+                                                    continue
+                                                for d in c.get("drops", []):
+                                                    if d.get("id") == s_drop_id:
+                                                        prev_m = _safe_int(d.get("currentMinutesWatched"), 0)
+                                                        if s_min > prev_m:
+                                                            d["currentMinutesWatched"] = s_min
+                                                            req_m = _safe_int(d.get("requiredMinutesWatched"), 0)
+                                                            self.miner["stalledCycles"] = 0
+                                                            last_progress_min = s_min
+                                                            last_progress_key = f"{c['id']}:{d['id']}"
+                                                            last_progress_ts = time.time()
+                                                            self.miner["statusText"] = (
+                                                                f"{ch['displayName']} 시청 중 · {d['name']} ({s_min}/{req_m}분)"
+                                                            )
+                                                            logged_msg = f"실시간 진행도 상승: {d['name']} ({s_min}/{req_m}분)"
+                                                            if req_m > 0 and prev_m < req_m <= s_min:
+                                                                trigger_sync = True
+                                                        break
+                                    if logged_msg:
+                                        self.add_log("success", logged_msg)
+                                    if trigger_sync:
+                                        last_sync_ts = 0.0
+                        except TwitchAuthError:
+                            self._refresh_token_if_needed(force=True, failed_token=self._get_token())
+                        except Exception:
+                            pass
 
                     err_backoff = 5.0
                     stop_ev.wait(2.0)
