@@ -190,11 +190,9 @@ jobs:
           - \`SHA256SUMS.txt\` — 배포 파일 SHA-256 체크섬
 
           ### 주요 변경 사항 / Highlights
-          - **Android 오프라인 영구 잠금 해결**: \`NetworkCallback\`을 \`registerDefaultNetworkCallback\` + 활성 네트워크 집합 추적 + 실시간 \`activeNetwork\` 재검증으로 교체해 Wi-Fi/5G 전환·VPN·듀얼SIM 환경에서 진행이 멈추던 버그 수정
-          - **Android 화면 꺼짐·Doze 방어 강화**: \`PARTIAL_WAKE_LOCK\`(10분 타임아웃, 4분 주기 자동 갱신) + \`WifiLock\`을 모든 실행 단계(\`SYNCING\`/\`WAITING_FOR_CAMPAIGN\` 포함)에서 유지하고, 루프 타이머에 \`SystemClock.elapsedRealtime()\` 단조 시계를 적용해 백그라운드 동결 방지
-          - **동기화 경합·\`NO_IDS\` 자가 복구**: 시작 직후 \`syncNow\` 경합을 대기하도록 수정하고(Android & PC), Beacon 전송 전 \`userId\` 누락 시 토큰 재검증으로 자동 복구
-          - **데스크탑 Chrome User-Agent 통일**: Android 클라이언트의 \`BROWSER_UA\`를 검증된 PC/공유기와 동일한 데스크탑 Chrome UA로 통일
-          - **3개 플랫폼 기기 로그인 복원력 강화**: 브라우저/2FA 전환 중 일시적 네트워크 오류(\`IOException\`/5xx)에도 폴링을 중단하지 않고 자동 재시도하며, HTTP 429(\`slow_down\`)와 치명적 오류(\`access_denied\`/4xx)를 분리 처리. Android는 \`ON_RESUME\` 즉시 폴링 깨우기, \`rememberSaveable\` 상태 유지, 공식 Twitch 앱 가로채기를 피하는 웹 브라우저 우선 열기 지원
+          - **[긴급 수정] Android 실기기 \`HLS HEAD\` 정규식 크래시(\`PatternSyntaxException\`) 해결**: Android ART(ICU 정규식 엔진)에서 이스케이프되지 않은 \`}\`가 매 20초마다 예외를 발생시켜 \`HLS HEAD\` 하트비트가 전송되지 않던 치명적 버그 수정(\`\\}\` 이스케이프 + \`#EXTM3U\` 빠른 경로 + ICU 정규식 검증 테스트 추가)
+          - **HTTP/2 호환성 개선**: OkHttp \`sendHlsHeadHeartbeat\`에서 수동 \`Connection: close\` / \`keep-alive\` 헤더 제거 및 세그먼트 전체 실패 시 원인 로그(\`errorDetail\`) 노출
+          - **포함된 \`v1.1.2\` 안정성 수정**: Android \`NetworkCallback\` 오프라인 영구 잠금 해제, \`PARTIAL_WAKE_LOCK\` + \`WifiLock\` 상시 유지 및 단조 시계 적용, \`syncNow\` 경합 대기 및 \`NO_IDS\` 자가 복구, 데스크탑 Chrome UA 통일, 3개 플랫폼 기기 로그인 일시 오류 재시도 및 브라우저 우선 열기
           - **보안 주의**: OpenWrt 웹 대시보드 포트는 내부망(LAN) 전용이며 직접 지정해야 합니다. 절대 WAN으로 외부 노출하지 마세요.
           - **타르코프 연동**: 인게임 수령을 위해 BSG 프로필(\`https://www.escapefromtarkov.com/profile\`)에서 Twitch 계정을 먼저 연동하세요.
           EOF

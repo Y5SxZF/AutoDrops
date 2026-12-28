@@ -21,7 +21,7 @@ import java.net.URI
 import java.time.Instant
 
 object DropLogic {
-    private val BANDWIDTH_REGEX = Regex("""BANDWIDTH=(\d+)""")
+    internal val BANDWIDTH_REGEX = Regex("""BANDWIDTH=(\d+)""")
 
     fun normalizeGameName(name: String?): String = (name ?: "").trim().lowercase()
 

@@ -1403,6 +1403,9 @@ class DropsEngine(
                                         )
                                     }
                                 }
+                                if (!res.ok && res.okCount == 0 && !res.errorDetail.isNullOrBlank()) {
+                                    addLog("warn", "HLS HEAD 세그먼트 전송 실패 (${ch.login}): ${res.errorDetail}")
+                                }
                                 emitSnapshot()
                             }
                         } catch (e: Exception) {

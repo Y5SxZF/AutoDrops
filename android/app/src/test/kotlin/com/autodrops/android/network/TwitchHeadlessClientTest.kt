@@ -1,5 +1,6 @@
 package com.autodrops.android.network
 
+import com.autodrops.android.domain.DropLogic
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -285,5 +286,48 @@ class TwitchHeadlessClientTest {
         val transientErr = runCatching { client.pollDeviceAuth("code-4") }.exceptionOrNull()
         assertNotNull(transientErr)
         assertFalse(transientErr is DevicePollFatalException)
+    }
+
+    @Test
+    fun allAndroidRegexesAreIcuStrictCompatible() {
+        val quantifier = Regex("""^\{\d+(?:,\d*)?\}""")
+        val patterns = listOf(
+            "HLS_WRAPPED_URL_REGEX" to TwitchHeadlessClient.HLS_WRAPPED_URL_REGEX.pattern,
+            "SETTINGS_JS_REGEX" to TwitchHeadlessClient.SETTINGS_JS_REGEX.pattern,
+            "BEACON_URL_REGEX" to TwitchHeadlessClient.BEACON_URL_REGEX.pattern,
+            "BANDWIDTH_REGEX" to DropLogic.BANDWIDTH_REGEX.pattern,
+        )
+        for ((name, pat) in patterns) {
+            var i = 0
+            while (i < pat.length) {
+                val ch = pat[i]
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == '{') {
+                    val m = quantifier.find(pat.substring(i))
+                    assertNotNull("Unescaped '{' outside quantifier in $name: $pat", m)
+                    i += m!!.value.length
+                    continue
+                }
+                assertFalse("Unescaped '}' in $name (throws PatternSyntaxException on ART/ICU): $pat", ch == '}')
+                i += 1
+            }
+        }
+    }
+
+    @Test
+    fun handlesWrappedJsonErrorPayloadInHlsMediaPlaylist() {
+        val var160 = server.url("/160p30.m3u8").toString()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"error":"forbidden","url":"https://x.ttvnw.net/a}",}""",
+            ),
+        )
+        val hb = client.sendHlsHeadHeartbeat(var160)
+        assertFalse(hb.ok)
+        assertEquals(0, hb.totalCount)
+        assertEquals("JSON error payload", hb.errorDetail)
     }
 }

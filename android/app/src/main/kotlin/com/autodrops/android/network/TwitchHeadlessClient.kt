@@ -79,6 +79,7 @@ data class HlsHeartbeatResult(
     val status: Int,
     val okCount: Int,
     val totalCount: Int,
+    val errorDetail: String? = null,
 )
 
 data class BeaconHeartbeatResult(
@@ -538,20 +539,23 @@ class TwitchHeadlessClient(
         val req = Request.Builder()
             .url(variantUrl)
             .header("User-Agent", BROWSER_UA)
-            .header("Connection", "close")
             .get()
             .build()
         val (status, media) = executeText(req)
         if (status != 200) return HlsHeartbeatResult(false, status, 0, 0)
-        val cleaned = media.replace(Regex(""""url": ?".+}",?"""), "").trimStart()
-        if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
-            return HlsHeartbeatResult(false, 0, 0, 0)
+        val trimmedMedia = media.trimStart()
+        if (!trimmedMedia.startsWith("#EXTM3U")) {
+            val cleaned = trimmedMedia.replace(HLS_WRAPPED_URL_REGEX, "").trimStart()
+            if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+                return HlsHeartbeatResult(false, 0, 0, 0, "JSON error payload")
+            }
         }
         val chunks = DropLogic.parseHlsAllSegments(media, variantUrl)
         if (chunks.isEmpty()) return HlsHeartbeatResult(false, 0, 0, 0)
 
         var okCount = 0
         var lastStatus = 0
+        var lastError: String? = null
         for (segUrl in chunks) {
             var code = 0
             for (attempt in 0..1) {
@@ -559,15 +563,16 @@ class TwitchHeadlessClient(
                     val headReq = Request.Builder()
                         .url(segUrl)
                         .header("User-Agent", BROWSER_UA)
-                        .header("Connection", "keep-alive")
                         .head()
                         .build()
                     httpClient.newCall(headReq).execute().use { resp ->
                         code = resp.code
                     }
+                    lastError = null
                     break
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     code = 0
+                    lastError = "${e.javaClass.simpleName}: ${e.message}"
                 }
             }
             lastStatus = code
@@ -578,6 +583,7 @@ class TwitchHeadlessClient(
             status = lastStatus,
             okCount = okCount,
             totalCount = chunks.size,
+            errorDetail = if (okCount == 0) lastError else null,
         )
     }
 
@@ -766,9 +772,10 @@ class TwitchHeadlessClient(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
         private const val BEACON_CACHE_OK_TTL_MS = 6L * 3600_000L
         private const val BEACON_CACHE_FALLBACK_TTL_MS = 300_000L
-        private val SETTINGS_JS_REGEX =
+        internal val HLS_WRAPPED_URL_REGEX = Regex(""""url": ?".+\}",?""")
+        internal val SETTINGS_JS_REGEX =
             Regex("""https://(?:static\.twitchcdn\.net|assets\.twitch\.tv)/config/settings\.[0-9a-f]+\.js""")
-        private val BEACON_URL_REGEX = Regex(""""(?:spade_url|beacon_url)"\s*:\s*"(https://[^"]+)"""")
+        internal val BEACON_URL_REGEX = Regex(""""(?:spade_url|beacon_url)"\s*:\s*"(https://[^"]+)"""")
 
         const val ACCOUNT_FULL_QUERY = """query AutoDropsAccountFull {
   currentUser {
