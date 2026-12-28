@@ -2,6 +2,9 @@ param(
   [string]$RouterHost = "192.168.1.1",
   [int]$Port = 22,
   [string]$User = "root",
+  [int]$WebPort = 0,
+  [string]$BindHost = "",
+  [string]$AllowedHosts = "",
   [string]$IdentityFile = "",
   [string]$HostKey = "",
   [switch]$UsePutty
@@ -9,7 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Validate inputs to prevent SSH option injection
+# Validate inputs to prevent SSH/UCI option injection
 if ($RouterHost -notmatch '^[A-Za-z0-9._:\[\]-]+$' -or $RouterHost.StartsWith('-')) {
   throw "Invalid RouterHost: $RouterHost"
 }
@@ -18,6 +21,23 @@ if ($User -notmatch '^[A-Za-z0-9._-]+$' -or $User.StartsWith('-')) {
 }
 if ($Port -lt 1 -or $Port -gt 65535) {
   throw "Invalid Port: $Port"
+}
+if ($WebPort -eq 0) {
+  $rawWebPort = (Read-Host "Web dashboard port (1-65535, e.g. 9000)").Trim()
+  $parsedWebPort = 0
+  if (-not [int]::TryParse($rawWebPort, [ref]$parsedWebPort)) {
+    throw "Invalid WebPort: '$rawWebPort' (expected 1-65535)"
+  }
+  $WebPort = $parsedWebPort
+}
+if ($WebPort -lt 1 -or $WebPort -gt 65535) {
+  throw "Invalid WebPort: $WebPort (expected 1-65535)"
+}
+if ($BindHost -and ($BindHost -notmatch '^[A-Za-z0-9._:\[\]-]+$' -or $BindHost.StartsWith('-'))) {
+  throw "Invalid BindHost: $BindHost"
+}
+if ($AllowedHosts -and $AllowedHosts -notmatch '^[A-Za-z0-9._:,\[\]-]+$') {
+  throw "Invalid AllowedHosts: $AllowedHosts"
 }
 if ($IdentityFile -and -not (Test-Path -LiteralPath $IdentityFile)) {
   throw "IdentityFile not found: $IdentityFile"
@@ -166,17 +186,29 @@ try {
   Write-Host "[2/4] Preparing directories..."
   Invoke-RemoteCmd "mkdir -p /opt/autodrops /etc/autodrops && chmod 700 /etc/autodrops"
 
-  Write-Host "[3/4] Uploading daemon, UI, and init script (LF normalized)..."
+  $uciLines = @(
+    "config autodrops 'main'"
+    "`toption port '$WebPort'"
+    "`toption data_dir '/etc/autodrops'"
+  )
+  if ($BindHost) { $uciLines += "`toption host '$BindHost'" }
+  if ($AllowedHosts) { $uciLines += "`toption allowed_hosts '$AllowedHosts'" }
+  $uciCfgTmp = [IO.Path]::GetTempFileName()
+  [IO.File]::WriteAllText($uciCfgTmp, (($uciLines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+  $tmpFiles += $uciCfgTmp
+
+  Write-Host "[3/4] Uploading daemon, UI, init script, and UCI config (LF normalized)..."
   Copy-ToRemote $pyLf "/opt/autodrops/autodrops_router.py"
   Copy-ToRemote $uiLf "/opt/autodrops/ui.html"
   Copy-ToRemote $initLf "/etc/init.d/autodrops"
+  Copy-ToRemote $uciCfgTmp "/etc/config/autodrops"
 
-  Write-Host "[4/4] Enabling and starting service..."
-  Invoke-RemoteCmd "chmod +x /opt/autodrops/autodrops_router.py /etc/init.d/autodrops && /etc/init.d/autodrops enable && /etc/init.d/autodrops restart"
+  Write-Host "[4/4] Enabling and starting service on port $WebPort..."
+  Invoke-RemoteCmd "chmod 600 /etc/config/autodrops && chmod +x /opt/autodrops/autodrops_router.py /etc/init.d/autodrops && /etc/init.d/autodrops enable && /etc/init.d/autodrops restart"
   Start-Sleep -Seconds 3
 
-  $health = Invoke-RestMethod -Uri "http://${urlHost}:8787/api/health" -TimeoutSec 5
-  Write-Host "DEPLOY_OK -> http://${urlHost}:8787 ($($health | ConvertTo-Json -Compress))"
+  $health = Invoke-RestMethod -Uri "http://${urlHost}:${WebPort}/api/health" -TimeoutSec 5
+  Write-Host "DEPLOY_OK -> http://${urlHost}:${WebPort} ($($health | ConvertTo-Json -Compress))"
 } finally {
   foreach ($f in $tmpFiles) {
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue

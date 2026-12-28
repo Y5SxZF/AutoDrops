@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -24,11 +25,13 @@ from autodrops_router import (
     get_next_farmable_drop,
     is_tarkov_game,
     is_watchdog_channel_valid,
+    main as router_main,
     make_handler,
     merge_campaigns,
     normalize_drop,
     parse_hls_last_segment,
     parse_hls_lowest_variant,
+    parse_port,
     rank_eligible_channels,
     select_next_target_campaign,
     validate_settings,
@@ -752,15 +755,34 @@ chunks/seg-2.ts
         self.assertEqual([c["login"] for c in merged[0]["allowedChannels"]], ["pestily"])
         self.assertFalse(merged[0]["isPublicPreview"])
 
+    def test_port_parsing_validation(self):
+        self.assertEqual(parse_port(1), 1)
+        self.assertEqual(parse_port("9000"), 9000)
+        self.assertEqual(parse_port(" 65535 "), 65535)
+        for bad in (None, "", "   ", 0, -1, 65536, "abc", "90.5", True, False):
+            with self.assertRaises(ValueError):
+                parse_port(bad)
+
+        with patch.object(sys, "argv", ["autodrops_router.py"]), patch.dict(
+            os.environ, {}, clear=False
+        ):
+            os.environ.pop("AUTODROPS_PORT", None)
+            with patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as ctx:
+                    router_main()
+                self.assertEqual(ctx.exception.code, 2)
+
     def test_ui_and_init_hygiene(self):
         router_dir = os.path.dirname(__file__)
         allowed_ips = {"192.168.1.1", "127.0.0.1", "0.0.0.0"}
         ipv4_re = re.compile(r"(?<!Chrome/)\b(?:\d{1,3}\.){3}\d{1,3}\b")
+        legacy_port = "87" + "87"
 
         with open(os.path.join(router_dir, "ui.html"), "r", encoding="utf-8") as f:
             ui = f.read()
         self.assertIn("OpenWrt", ui)
         self.assertEqual(set(ipv4_re.findall(ui)) - allowed_ips, set())
+        self.assertNotIn(legacy_port, ui)
         self.assertIsNone(re.search(r"\bon(?:click|change|input)\s*=", ui, re.IGNORECASE))
         self.assertIn("X-AutoDrops-CSRF", ui)
         self.assertIn("safeHttpsUrl", ui)
@@ -772,6 +794,7 @@ chunks/seg-2.ts
         self.assertNotIn(b"\r", init_raw)
         init_txt = init_raw.decode("utf-8")
         self.assertEqual(set(ipv4_re.findall(init_txt)) - allowed_ips, set())
+        self.assertNotIn(legacy_port, init_txt)
         self.assertIn("python3 -B", init_txt)
         self.assertIn("respawn 3600 15 0", init_txt)
         self.assertIn("network.lan.ipaddr", init_txt)
@@ -779,13 +802,18 @@ chunks/seg-2.ts
         with open(os.path.join(router_dir, "autodrops_router.py"), "r", encoding="utf-8") as f:
             py_txt = f.read()
         self.assertEqual(set(ipv4_re.findall(py_txt)) - allowed_ips, set())
+        self.assertNotIn(legacy_port, py_txt)
         self.assertIn('default="192.168.1.1"', py_txt)
+        self.assertIn("AUTODROPS_PORT", py_txt)
 
         with open(os.path.join(router_dir, "deploy.ps1"), "r", encoding="utf-8") as f:
             deploy_txt = f.read()
         self.assertEqual(set(ipv4_re.findall(deploy_txt)) - allowed_ips, set())
+        self.assertNotIn(legacy_port, deploy_txt)
         self.assertIn('= "192.168.1.1"', deploy_txt)
         self.assertIn("= 22", deploy_txt)
+        self.assertIn("$WebPort", deploy_txt)
+        self.assertIn("/etc/config/autodrops", deploy_txt)
         self.assertNotIn("-pw ", deploy_txt)
         self.assertIn("-O", deploy_txt)
         self.assertIn("opkg", deploy_txt)

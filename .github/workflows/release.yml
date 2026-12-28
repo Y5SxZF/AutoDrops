@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-router:
+    name: Build OpenWrt Router Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run router unit tests
+        run: python -B -W error -m unittest discover -s router -p "test_*.py" -v
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package OpenWrt router bundle
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p bundle/AutoDrops-OpenWrt-Router dist-release
+          cp router/autodrops_router.py router/ui.html router/autodrops.init router/deploy.ps1 README.md LICENSE bundle/AutoDrops-OpenWrt-Router/
+          tar -czf "dist-release/AutoDrops-OpenWrt-Router-${TAG}.tar.gz" -C bundle AutoDrops-OpenWrt-Router
+          (cd bundle && zip -r "../dist-release/AutoDrops-OpenWrt-Router-${TAG}.zip" AutoDrops-OpenWrt-Router)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: router-bundle
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Portable EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build Windows portable executable
+        run: npm run dist
+
+      - name: Prepare release binary
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          $exe = Get-ChildItem -Path "release" -Filter "AutoDrops *.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Portable EXE not found in release/" }
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination "dist-release/AutoDrops-${tag}-win-portable.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-router, build-windows]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum AutoDrops-* | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          cat <<EOF > release-notes.md
+          ## AutoDrops ${TAG}
+
+          ### 포함된 파일 / Release Assets
+          - \`AutoDrops-OpenWrt-Router-${TAG}.tar.gz\` / \`.zip\` — OpenWrt 공유기 24/7 에디션 (외부 의존성 없는 Python 3 표준 라이브러리 전용)
+          - \`AutoDrops-${TAG}-win-portable.exe\` — Windows 포터블 데스크톱 앱
+          - \`SHA256SUMS.txt\` — 배포 파일 SHA-256 체크섬
+
+          ### 주요 변경 사항 / Highlights
+          - Escape from Tarkov 우선 지원 (무료 시청 드롭스 / 유료 구독 전용 드롭스 자동 분리) 및 전체 활성 Twitch 드롭스 캠페인 지원
+          - OpenWrt 웹 대시보드 포트 기본 하드코딩 제거 — 배포 시 \`-WebPort <PORT>\`, \`/etc/config/autodrops\`(\`uci set autodrops.main.port\`), 또는 \`--port <PORT>\` / \`AUTODROPS_PORT\`로 직접 지정
+          - **보안 주의**: OpenWrt 웹 대시보드 포트는 내부망(LAN) 전용입니다. 절대 WAN으로 외부 노출하지 마세요.
+          - **타르코프 연동**: 인게임 수령을 위해 BSG 프로필(\`https://www.escapefromtarkov.com/profile\`)에서 Twitch 계정을 먼저 연동하세요.
+          EOF
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --title "AutoDrops ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* --repo "$REPO" --title "AutoDrops ${TAG}" --notes-file release-notes.md
+          fi

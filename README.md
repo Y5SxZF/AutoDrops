@@ -6,6 +6,16 @@
 
 ---
 
+## Downloads / 다운로드 (Releases)
+
+최신 릴리스: [https://github.com/Y5SxZF/AutoDrops/releases/latest](https://github.com/Y5SxZF/AutoDrops/releases/latest)
+
+- `AutoDrops-OpenWrt-Router-<tag>.tar.gz` / `.zip` — OpenWrt 공유기 24/7 에디션 번들
+- `AutoDrops-<tag>-win-portable.exe` — Windows 포터블 데스크톱 앱
+- `SHA256SUMS.txt` — 배포 파일 SHA-256 체크섬 (무결성 검증 및 VirusTotal 확인용)
+
+---
+
 ## Key Features / 주요 기능
 
 ### Shared Drops Engine / 공통 드롭스 엔진
@@ -25,7 +35,7 @@
 - **외부 의존성 제로 (Python 3 stdlib only)**: `pip` 설치 없이 OpenWrt의 기본 `python3` 표준 라이브러리만으로 동작합니다.
 - **Twitch TV Device OAuth 로그인**: 별도 브라우저 쿠키 추출 없이 기기 코드 인증으로 로그인 및 토큰 자동 갱신을 수행합니다.
 - **초경량 Watch Heartbeat**: 영상을 디코딩하지 않고 HLS `HEAD` 요청과 Twitch Beacon `minute-watched` 하트비트(약 59초 주기)로 시청 시간을 누적합니다.
-- **LAN 전용 웹 대시보드 (포트 `8787`)**: 동일 내부망의 PC/스마트폰 브라우저에서 상태 확인, 캠페인 토글, 우선순위 조정, 수동 수령 및 로그 확인이 가능합니다.
+- **LAN 전용 웹 대시보드 (수동 지정 포트 `<PORT>`)**: 동일 내부망의 PC/스마트폰 브라우저에서 상태 확인, 캠페인 토글, 우선순위 조정, 수동 수령 및 로그 확인이 가능합니다. (기본 하드코딩 포트 없음 — 설치 시 직접 지정)
 - **CSRF / Host 검증 보호**: 웹 API 요청에 대한 Host 및 출처 검증으로 내부망 대시보드의 악의적인 교차 출처 요청을 차단합니다.
 - **NAND 플래시 수명 보호**: 상태 파일(`state.json`)을 임시 파일 작성 → `fsync` → 원자적 교체(`os.replace`) 방식으로 최소한만 기록하며, 데이터 디렉터리(`0700`)와 상태 파일(`0600`) 권한을 제한합니다.
 - **`procd` 서비스 연동**: `router/autodrops.init` 스크립트가 UCI `network.lan.ipaddr`에서 LAN IP를 자동 감지(`/etc/config/autodrops`로 재정의 가능, 실패 시 `0.0.0.0` 폴백)하고 `python3 -B`로 실행하며 부팅 시 자동 실행 및 자동 재시작을 지원합니다.
@@ -40,7 +50,7 @@
 | PC 상시 구동 | 필요 | 불필요 (공유기 단독 24/7 동작) |
 | Twitch 로그인 | 앱 내 Twitch 웹 로그인 (`persist:twitch`) | TV Device OAuth 기기 코드 인증 |
 | 시청 방식 | Electron 백그라운드 플레이어 (160p 음소거) | HLS `HEAD` + Beacon 하트비트 |
-| 제어 인터페이스 | 데스크톱 GUI + Windows 시스템 트레이 | LAN 전용 웹 대시보드 (`http://192.168.1.1:8787`) |
+| 제어 인터페이스 | 데스크톱 GUI + Windows 시스템 트레이 | LAN 전용 웹 대시보드 (`http://192.168.1.1:<PORT>`) |
 | 외부 런타임 의존성 | React, Electron, Lucide | 없음 (Python 3 표준 라이브러리 전용) |
 
 ---
@@ -110,40 +120,43 @@ ssh -p 22 root@192.168.1.1 "mkdir -p /opt/autodrops /etc/autodrops && chmod 700 
 scp -O -P 22 router/autodrops_router.py router/ui.html root@192.168.1.1:/opt/autodrops/
 scp -O -P 22 router/autodrops.init root@192.168.1.1:/etc/init.d/autodrops
 
-# 3) 권한 설정(및 LF 줄바꿈 보장) 후 서비스 활성화·시작
+# 3) 수동 웹 포트 설정 (예: 원하는 1-65535 포트 입력)
+ssh -p 22 root@192.168.1.1 "touch /etc/config/autodrops && uci set autodrops.main=autodrops && uci set autodrops.main.port='<PORT>' && uci set autodrops.main.data_dir='/etc/autodrops' && uci commit autodrops && chmod 600 /etc/config/autodrops"
+
+# 4) 권한 설정(및 LF 줄바꿈 보장) 후 서비스 활성화·시작
 ssh -p 22 root@192.168.1.1 "sed -i 's/\r$//' /etc/init.d/autodrops && chmod +x /opt/autodrops/autodrops_router.py /etc/init.d/autodrops && /etc/init.d/autodrops enable && /etc/init.d/autodrops restart"
 ```
 
 ### 3. Deploy via `router/deploy.ps1` (Windows PowerShell)
 
-Windows에서는 보조 스크립트 `router/deploy.ps1`를 사용할 수도 있습니다(기본값: `-RouterHost "192.168.1.1"`, `-Port 22`). 기본적으로 내장 OpenSSH(`ssh`/`scp`)를 사용하며, OpenSSH 9+ 환경에서는 Dropbear 호환을 위해 `-O` 레거시 SCP 모드를 자동 감지하고 OpenSSH가 없거나 `-UsePutty` 지정 시 PuTTY(`plink`/`pscp`)로 폴백합니다.
+Windows에서는 보조 스크립트 `router/deploy.ps1`를 사용할 수도 있습니다(기본값: `-RouterHost "192.168.1.1"`, `-Port 22`). `-WebPort`를 생략하면 실행 중 대화형으로 웹 대시보드 포트를 입력받으며, 지정한 값은 `/etc/config/autodrops`에 저장됩니다. 기본적으로 내장 OpenSSH(`ssh`/`scp`)를 사용하며, OpenSSH 9+ 환경에서는 Dropbear 호환을 위해 `-O` 레거시 SCP 모드를 자동 감지하고 OpenSSH가 없거나 `-UsePutty` 지정 시 PuTTY(`plink`/`pscp`)로 폴백합니다.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\router\deploy.ps1 -RouterHost 192.168.1.1 -Port 22 -User root
+powershell -ExecutionPolicy Bypass -File .\router\deploy.ps1 -RouterHost 192.168.1.1 -Port 22 -User root -WebPort <PORT>
 ```
 
-배포가 끝나면 내부망 브라우저에서 다음 주소로 접속해 TV Device OAuth 로그인을 진행하세요:
+배포가 끝나면 내부망 브라우저에서 지정한 포트로 접속해 TV Device OAuth 로그인을 진행하세요:
 
 ```text
-http://192.168.1.1:8787
+http://192.168.1.1:<PORT>
 ```
 
 상태 확인용 헬스 체크:
 
 ```bash
-curl http://192.168.1.1:8787/api/health
+curl http://192.168.1.1:<PORT>/api/health
 ```
 
 ### CLI Options & Service Management / CLI 옵션 및 서비스 관리
 
 `router/autodrops_router.py` 주요 옵션:
 - `--host` : 바인드 IP (기본값: `192.168.1.1`, LAN 인터페이스 전용 권장)
-- `--port` : HTTP 포트 (기본값: `8787`)
+- `--port` : **필수** HTTP 포트 (`1–65535`, 생략 시 `AUTODROPS_PORT` 환경 변수 참조; 기본 하드코딩 포트 없음)
 - `--data-dir` : 상태 파일 저장 디렉터리 (기본값: `/etc/autodrops`)
 - `--allowed-hosts` : 추가 허용 `Host` 헤더 목록 (쉼표 구분, 선택 사항)
 - `--ui` : 웹 대시보드 HTML 경로 (기본값: 스크립트와 같은 디렉터리의 `ui.html`)
 
-(`router/autodrops.init`은 `/etc/config/autodrops`의 `host`, `port`, `data_dir`, `allowed_hosts` 설정을 읽으며, 미설정 시 UCI `network.lan.ipaddr`을 자동 감지합니다.)
+(`router/autodrops.init`은 `/etc/config/autodrops`의 `port`(필수), `host`, `data_dir`, `allowed_hosts` 설정을 읽으며, `host` 미설정 시 UCI `network.lan.ipaddr`을 자동 감지합니다.)
 
 서비스 제어 명령:
 ```sh
@@ -203,7 +216,7 @@ AutoDrops/
 - **비공식 오픈소스 프로젝트**: 본 프로젝트는 **Twitch** 또는 **Battlestate Games (BSG)**와 제휴, 후원 또는 공식 승인 관계가 없습니다.
 - **비공식 API 사용**: 본 도구는 Twitch의 비공식 GraphQL(`gql.twitch.tv`) 및 TV Device OAuth 엔드포인트를 사용합니다. 서비스 약관(ToS) 준수 여부 및 사용에 따른 책임은 전적으로 사용자 본인에게 있으며, Twitch API 변경 시 사전 예고 없이 동작이 중단될 수 있습니다.
 - **Escape from Tarkov 계정 연동 필수**: 인게임에서 타르코프 드롭스를 정상적으로 수령하려면 반드시 BSG 공식 프로필 페이지([https://www.escapefromtarkov.com/profile](https://www.escapefromtarkov.com/profile))에서 Twitch 계정을 사전 연동해야 합니다.
-- **LAN 전용 경고 (WAN 노출 절대 금지)**: OpenWrt 공유기 에디션의 웹 대시보드(기본 포트 **`8787`**)는 **내부망(LAN) 전용**입니다. 절대로 포트 포워딩하거나 방화벽에서 WAN으로 외부 노출하지 마세요.
+- **LAN 전용 경고 (WAN 노출 절대 금지)**: OpenWrt 공유기 에디션의 웹 대시보드(직접 지정한 `<PORT>`)는 **내부망(LAN) 전용**입니다. 절대로 포트 포워딩하거나 방화벽에서 WAN으로 외부 노출하지 마세요.
 
 ---
 

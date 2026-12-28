@@ -5,16 +5,31 @@ USE_PROCD=1
 
 start_service() {
     LAN_IP=""
-    PORT="8787"
+    PORT=""
     DATA_DIR="/etc/autodrops"
     ALLOWED_HOSTS=""
 
     if [ -f /etc/config/autodrops ]; then
         config_load autodrops
         config_get LAN_IP main host ""
-        config_get PORT main port "8787"
+        config_get PORT main port ""
         config_get DATA_DIR main data_dir "/etc/autodrops"
         config_get ALLOWED_HOSTS main allowed_hosts ""
+    fi
+
+    case "$PORT" in
+        ''|*[!0-9]*)
+            msg="Web port is not configured. Set port in /etc/config/autodrops: uci set autodrops.main.port='<PORT>' && uci commit autodrops"
+            logger -t autodrops "$msg"
+            echo "$msg" >&2
+            return 1
+            ;;
+    esac
+    if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+        msg="Invalid web port '$PORT'. Set a valid port (1-65535) in /etc/config/autodrops: uci set autodrops.main.port='<PORT>' && uci commit autodrops"
+        logger -t autodrops "$msg"
+        echo "$msg" >&2
+        return 1
     fi
 
     if [ -z "$LAN_IP" ]; then

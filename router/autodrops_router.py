@@ -3132,15 +3132,32 @@ def make_handler(
     return AutoDropsHandler
 
 
+def parse_port(value: Any) -> int:
+    """Validate and parse a manually configured TCP port (1..65535)."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError("Port is required (1-65535).")
+    raw = str(value).strip()
+    if not raw or not raw.isdigit():
+        raise ValueError(f"Invalid port: {value!r} (expected 1-65535).")
+    port = int(raw)
+    if port < 1 or port > 65535:
+        raise ValueError(f"Port out of range: {port} (expected 1-65535).")
+    return port
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AutoDrops OpenWrt 24/7 Twitch Drops Daemon")
     parser.add_argument("--host", default="192.168.1.1", help="Bind IP (LAN-only recommended)")
-    parser.add_argument("--port", type=int, default=8787, help="HTTP port")
+    parser.add_argument(
+        "--port",
+        default=None,
+        help="Required HTTP port (1-65535); falls back to AUTODROPS_PORT env var",
+    )
     parser.add_argument("--data-dir", default="/etc/autodrops", help="Persistent state directory")
     parser.add_argument(
         "--allowed-hosts",
         default="",
-        help="Optional comma-separated extra Host header allowlist (e.g. openwrt.lan,router.local:8787)",
+        help="Optional comma-separated extra Host header allowlist (e.g. openwrt.lan,router.local:PORT)",
     )
     parser.add_argument(
         "--ui",
@@ -3149,11 +3166,17 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    raw_port = args.port if args.port is not None else os.environ.get("AUTODROPS_PORT")
+    try:
+        port = parse_port(raw_port)
+    except ValueError:
+        parser.error("Web port is required: pass --port <1-65535> or set AUTODROPS_PORT.")
+
     daemon = RouterMinerDaemon(args.data_dir)
     daemon.boot()
 
     handler_cls = make_handler(daemon, args.ui, allowed_hosts=args.allowed_hosts)
-    server = AutoDropsHTTPServer((args.host, args.port), handler_cls)
+    server = AutoDropsHTTPServer((args.host, port), handler_cls)
 
     shutdown_flag = {"requested": False, "signum": 0}
     watcher_stop = threading.Event()
@@ -3177,7 +3200,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
 
-    print(f"AutoDrops Router listening on http://{args.host}:{args.port}", flush=True)
+    print(f"AutoDrops Router listening on http://{args.host}:{port}", flush=True)
     try:
         server.serve_forever()
     finally:
