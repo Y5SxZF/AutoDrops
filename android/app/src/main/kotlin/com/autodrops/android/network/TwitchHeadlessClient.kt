@@ -33,6 +33,8 @@ import java.util.zip.GZIPOutputStream
 
 class TwitchAuthException(message: String) : RuntimeException(message)
 
+class DevicePollFatalException(message: String) : RuntimeException(message)
+
 data class DeviceAuthStart(
     val deviceCode: String,
     val userCode: String,
@@ -45,6 +47,7 @@ sealed class DevicePollResult {
     data object Pending : DevicePollResult()
     data object SlowDown : DevicePollResult()
     data object Expired : DevicePollResult()
+    data class Denied(val message: String) : DevicePollResult()
     data class Success(
         val accessToken: String,
         val refreshToken: String?,
@@ -206,11 +209,19 @@ class TwitchHeadlessClient(
                 expiresInSec = (obj["expires_in"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
             )
         }
+        if (status == 429) return DevicePollResult.SlowDown
         if (status == 400) {
             val lower = text.lowercase()
             if ("authorization_pending" in lower) return DevicePollResult.Pending
             if ("slow_down" in lower) return DevicePollResult.SlowDown
             if ("expired" in lower || "invalid device" in lower) return DevicePollResult.Expired
+            if ("access_denied" in lower) {
+                return DevicePollResult.Denied("사용자가 Twitch 기기 승인을 거부했습니다.")
+            }
+            throw DevicePollFatalException("Device poll HTTP $status: ${text.take(180)}")
+        }
+        if (status == 401 || status == 403 || status in 400..499) {
+            throw DevicePollFatalException("Device poll HTTP $status: ${text.take(180)}")
         }
         throw RuntimeException("Device poll HTTP $status: ${text.take(180)}")
     }
@@ -752,7 +763,7 @@ class TwitchHeadlessClient(
             "https://trowel.twitch.tv/track",
         )
         private const val BROWSER_UA =
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
         private const val BEACON_CACHE_OK_TTL_MS = 6L * 3600_000L
         private const val BEACON_CACHE_FALLBACK_TTL_MS = 300_000L
         private val SETTINGS_JS_REGEX =

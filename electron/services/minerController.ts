@@ -35,6 +35,7 @@ import {
 } from './storage';
 import { createEmptyWatcherStatus, StreamWatcherService } from './streamWatcher';
 import {
+  DevicePollFatalError,
   type DropSessionInfo,
   TwitchAuthError,
   TwitchHeadlessClient,
@@ -87,6 +88,7 @@ export class MinerController {
   private devicePollToken = 0;
 
   private isSyncing = false;
+  private activeSyncPromise: Promise<{ ok: boolean; message?: string }> | null = null;
   private campaigns: DropCampaign[] = [];
   private dashboardCampaignsRaw: any[] = [];
   private inventoryInProgressRaw: any[] = [];
@@ -500,6 +502,8 @@ export class MinerController {
     pollId: number,
   ): Promise<void> {
     let waitSec = intervalSec;
+    let transientErrors = 0;
+    const pendingMessage = 'twitch.tv/activate 에서 위 코드를 입력하고 승인해 주세요.';
     while (!this.isDestroyed && pollId === this.devicePollToken) {
       if (Date.now() >= expiresAtMs) {
         if (pollId === this.devicePollToken) {
@@ -521,9 +525,17 @@ export class MinerController {
         const res = await this.client.pollDeviceAuth(deviceCode);
         if (this.isDestroyed || pollId !== this.devicePollToken) return;
 
-        if (res === 'pending') continue;
+        if (res === 'pending') {
+          waitSec = intervalSec;
+          if (transientErrors > 0) {
+            transientErrors = 0;
+            this.deviceAuth = { ...this.deviceAuth, message: pendingMessage };
+            this.scheduleEmit();
+          }
+          continue;
+        }
         if (res === 'slow_down') {
-          waitSec += 2;
+          waitSec = Math.min(20, waitSec + 2);
           continue;
         }
         if (res === 'expired') {
@@ -545,16 +557,30 @@ export class MinerController {
           return;
         }
       } catch (err) {
-        if (pollId === this.devicePollToken) {
+        if (pollId !== this.devicePollToken) return;
+        if (err instanceof DevicePollFatalError) {
           this.deviceAuth = {
             ...this.deviceAuth,
             status: 'error',
-            message: String(err instanceof Error ? err.message : err),
+            message: err.message,
           };
-          this.addLog('error', `기기 로그인 확인 실패: ${this.deviceAuth.message}`);
+          this.addLog('error', `기기 로그인 실패: ${this.deviceAuth.message}`);
           this.scheduleEmit();
+          return;
         }
-        return;
+        transientErrors += 1;
+        waitSec = Math.min(15, waitSec + 2);
+        if (transientErrors === 1 || transientErrors % 5 === 0) {
+          this.addLog(
+            'warn',
+            `기기 로그인 확인 일시 네트워크 오류 — 자동 재시도 중: ${String(err instanceof Error ? err.message : err)}`,
+          );
+        }
+        this.deviceAuth = {
+          ...this.deviceAuth,
+          message: '네트워크 일시 중단 — 자동 재시도 중입니다.',
+        };
+        this.scheduleEmit();
       }
     }
   }
@@ -649,10 +675,25 @@ export class MinerController {
   async syncNow(
     quick = false,
     claimAfter = false,
+    waitForExisting = false,
   ): Promise<{ ok: boolean; message?: string }> {
-    if (this.isSyncing) {
+    if (this.activeSyncPromise) {
+      if (waitForExisting) {
+        return this.activeSyncPromise;
+      }
       return { ok: true, message: '이미 동기화 중입니다.' };
     }
+    const run = this.executeSyncNow(quick, claimAfter).finally(() => {
+      this.activeSyncPromise = null;
+    });
+    this.activeSyncPromise = run;
+    return run;
+  }
+
+  private async executeSyncNow(
+    quick = false,
+    claimAfter = false,
+  ): Promise<{ ok: boolean; message?: string }> {
     this.isSyncing = true;
     this.scheduleEmit();
 
@@ -832,7 +873,7 @@ export class MinerController {
     this.addLog('info', '초경량 무영상(Streamless) 자동 드롭스 파밍을 시작합니다.');
 
     try {
-      await this.syncNow(false, false);
+      await this.syncNow(false, false, true);
       if (!this.isRunActive(token)) return { ok: true };
 
       await this.claimReadyDropsIfEnabled(token);

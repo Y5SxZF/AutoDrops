@@ -18,6 +18,7 @@ from autodrops_router import (
     MAX_HTTP_BYTES,
     PROBE_DURATION_SEC,
     AutoDropsHTTPServer,
+    DevicePollFatalError,
     RouterMinerDaemon,
     RouterStorage,
     TwitchAuthError,
@@ -1132,6 +1133,51 @@ chunks/seg-2.ts
 
             self.assertEqual(daemon.miner["statusText"], "WTLive 시청 중 · Drop 5 (295/300분)")
             self.assertTrue(any("신규 드롭스 세션 감지" in l["message"] for l in daemon.logs))
+            daemon.shutdown()
+
+    def test_device_auth_poll_retries_transient_errors_and_stops_on_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = RouterMinerDaemon(tmp, skip_boot_network=True)
+            cancel_ev = threading.Event()
+            daemon._device_cancel = cancel_ev
+            daemon.device_auth = {"status": "pending", "message": "wait"}
+
+            outcomes = [
+                urllib.error.URLError("temporary dns failure"),
+                RuntimeError("Device poll HTTP 503: unavailable"),
+                {"access_token": "tok-ok", "refresh_token": "ref-ok", "expires_in": 3600},
+            ]
+            idx = {"n": 0}
+
+            def fake_poll(_code):
+                val = outcomes[idx["n"]]
+                idx["n"] += 1
+                if isinstance(val, Exception):
+                    raise val
+                return val
+
+            with patch.object(daemon.client, "poll_device_auth", side_effect=fake_poll), patch.object(
+                daemon, "_complete_login"
+            ) as mock_complete, patch.object(cancel_ev, "wait", return_value=False):
+                daemon._poll_device_auth_loop("dev-1", 3, time.time() + 120, cancel_ev)
+
+            self.assertEqual(idx["n"], 3)
+            mock_complete.assert_called_once_with("tok-ok", "ref-ok", expires_in=3600)
+            self.assertTrue(any("일시 네트워크 오류" in l["message"] for l in daemon.logs))
+
+            # Fatal error must abort immediately with status == "error"
+            cancel_ev2 = threading.Event()
+            daemon._device_cancel = cancel_ev2
+            daemon.device_auth = {"status": "pending", "message": "wait"}
+            with patch.object(
+                daemon.client,
+                "poll_device_auth",
+                side_effect=DevicePollFatalError("사용자가 Twitch 기기 승인을 거부했습니다."),
+            ), patch.object(cancel_ev2, "wait", return_value=False):
+                daemon._poll_device_auth_loop("dev-2", 3, time.time() + 120, cancel_ev2)
+
+            self.assertEqual(daemon.device_auth["status"], "error")
+            self.assertIn("거부", daemon.device_auth["message"])
             daemon.shutdown()
 
 

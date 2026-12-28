@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -23,14 +24,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class DropsForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var collectorJob: Job? = null
+    private var wakeRenewJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var lastWakeRenewMs = 0L
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +43,18 @@ class DropsForegroundService : Service() {
         wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoDrops::WatchLock")?.apply {
             setReferenceCounted(false)
         }
+        wifiLock = runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm?.createWifiLock(mode, "AutoDrops::WifiLock")?.apply {
+                setReferenceCounted(false)
+            }
+        }.getOrNull()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -46,7 +62,8 @@ class DropsForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 app.engine.stopMining()
-                releaseWakeLock()
+                stopWakeRenewal()
+                releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -62,6 +79,8 @@ class DropsForegroundService : Service() {
                 if (!app.engine.isMiningRunning()) {
                     app.engine.startMining()
                 }
+                ensureLocksHeld()
+                startWakeRenewal(app)
                 observeEngine(app)
             }
         }
@@ -70,7 +89,8 @@ class DropsForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         (application as? AutoDropsApplication)?.engine?.stopMining()
-        releaseWakeLock()
+        stopWakeRenewal()
+        releaseLocks()
         stopSelf()
     }
 
@@ -81,13 +101,11 @@ class DropsForegroundService : Service() {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.notify(NOTIF_ID, buildStatusNotification(snap))
 
-                if (snap.miner.running && (snap.miner.phase == MinerPhase.WATCHING || snap.miner.phase == MinerPhase.PROBING)) {
-                    ensureWakeLockHeld()
+                if (snap.miner.running) {
+                    ensureLocksHeld()
                 } else {
-                    releaseWakeLock()
-                }
-
-                if (!snap.miner.running) {
+                    stopWakeRenewal()
+                    releaseLocks()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -95,20 +113,44 @@ class DropsForegroundService : Service() {
         }
     }
 
-    private fun ensureWakeLockHeld() {
-        val now = System.currentTimeMillis()
-        val wl = wakeLock ?: return
-        if (!wl.isHeld || now - lastWakeRenewMs > 120_000L) {
-            runCatching { wl.acquire(WAKE_LOCK_TIMEOUT_MS) }
-            lastWakeRenewMs = now
+    private fun startWakeRenewal(app: AutoDropsApplication) {
+        if (wakeRenewJob?.isActive == true) return
+        wakeRenewJob = serviceScope.launch {
+            while (isActive) {
+                delay(WAKE_RENEW_INTERVAL_MS)
+                if (app.engine.isMiningRunning()) {
+                    ensureLocksHeld()
+                } else {
+                    releaseLocks()
+                    break
+                }
+            }
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun stopWakeRenewal() {
+        wakeRenewJob?.cancel()
+        wakeRenewJob = null
+    }
+
+    private fun ensureLocksHeld() {
+        wakeLock?.let { wl ->
+            runCatching { wl.acquire(WAKE_LOCK_TIMEOUT_MS) }
+        }
+        wifiLock?.let { wl ->
+            if (!wl.isHeld) {
+                runCatching { wl.acquire() }
+            }
+        }
+    }
+
+    private fun releaseLocks() {
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
-        lastWakeRenewMs = 0L
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
     }
 
     private fun buildStatusNotification(snap: AppSnapshot): Notification {
@@ -174,7 +216,8 @@ class DropsForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        stopWakeRenewal()
+        releaseLocks()
         collectorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -188,7 +231,8 @@ class DropsForegroundService : Service() {
         const val ACTION_START = "com.autodrops.android.START"
         const val ACTION_STOP = "com.autodrops.android.STOP"
         private const val NOTIF_ID = 1001
-        private const val WAKE_LOCK_TIMEOUT_MS = 3L * 60_000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60_000L
+        private const val WAKE_RENEW_INTERVAL_MS = 4L * 60_000L
 
         fun ensureChannels(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return

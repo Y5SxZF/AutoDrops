@@ -36,7 +36,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,9 +94,19 @@ fun DashboardScreen(
     onOpenUrl: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val pm = remember(context) { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }
-    val ignoringBattery = remember(snap.miner.running, snap.isLoggedIn) {
-        pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+    var ignoringBattery by remember(context, pm) {
+        mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true)
+    }
+    DisposableEffect(lifecycleOwner, context, pm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val miner = snap.miner

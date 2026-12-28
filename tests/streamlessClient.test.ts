@@ -2,6 +2,7 @@ import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   CLAIM_DROP_PERSISTED_HASH,
+  DevicePollFatalError,
   TWITCH_TV_CLIENT_ID,
   TwitchAuthError,
   TwitchHeadlessClient,
@@ -269,6 +270,31 @@ describe('TwitchHeadlessClient', () => {
       expect(rawCampaigns.map((c: any) => c.id)).toEqual(['real-wt']);
       expect(seenHeaders[1]).toBe('OAuth tok-xyz');
       expect(seenQueries[1]).toContain('isAccountConnected');
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it('distinguishes slow_down, fatal, and transient pollDeviceAuth errors', async () => {
+    const responses = [
+      new Response('{"message":"rate limited"}', { status: 429 }),
+      new Response('{"message":"access_denied"}', { status: 400 }),
+      new Response('{"message":"service unavailable"}', { status: 503 }),
+    ];
+    let idx = 0;
+    const client = new TwitchHeadlessClient({
+      fetchImpl: async () => responses[idx++]!,
+    });
+    try {
+      expect(await client.pollDeviceAuth('dev-1')).toBe('slow_down');
+      await expect(client.pollDeviceAuth('dev-2')).rejects.toBeInstanceOf(DevicePollFatalError);
+      try {
+        await client.pollDeviceAuth('dev-3');
+        throw new Error('Expected transient error');
+      } catch (err) {
+        expect(err).not.toBeInstanceOf(DevicePollFatalError);
+        expect(String(err)).toContain('HTTP 503');
+      }
     } finally {
       client.destroy();
     }

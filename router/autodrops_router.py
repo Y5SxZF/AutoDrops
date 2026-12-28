@@ -1033,6 +1033,10 @@ class RouterStorage:
 # Twitch Headless Client (TV Client ID — Zero IntegrityCheckFailed)
 # ---------------------------------------------------------------------------
 
+class DevicePollFatalError(Exception):
+    pass
+
+
 class TwitchHeadlessClient:
     def __init__(self) -> None:
         if os.path.exists(CA_BUNDLE_PATH):
@@ -1126,6 +1130,8 @@ class TwitchHeadlessClient:
         )
         if status == 200:
             return json.loads(text)
+        if status == 429:
+            return "slow_down"
         if status == 400:
             lower = text.lower()
             if "authorization_pending" in lower:
@@ -1134,6 +1140,11 @@ class TwitchHeadlessClient:
                 return "slow_down"
             if "expired" in lower or "invalid device" in lower:
                 return "expired"
+            if "access_denied" in lower:
+                raise DevicePollFatalError("사용자가 Twitch 기기 승인을 거부했습니다.")
+            raise DevicePollFatalError(f"Device poll HTTP {status}: {text[:180]}")
+        if status in (401, 403) or (400 <= status < 500):
+            raise DevicePollFatalError(f"Device poll HTTP {status}: {text[:180]}")
         raise RuntimeError(f"Device poll HTTP {status}: {text[:180]}")
 
     def refresh_oauth_token(self, refresh_token: str) -> Optional[Dict[str, Any]]:
@@ -2152,6 +2163,8 @@ class RouterMinerDaemon:
         cancel_ev: threading.Event,
     ) -> None:
         wait_sec = interval
+        transient_errors = 0
+        pending_msg = "twitch.tv/activate 에서 위 코드를 입력하고 승인해 주세요."
         while not cancel_ev.is_set() and not self._stop_event.is_set():
             if time.time() >= expires_at:
                 with self.lock:
@@ -2168,9 +2181,15 @@ class RouterMinerDaemon:
                 if cancel_ev.is_set():
                     return
                 if res == "pending":
+                    wait_sec = interval
+                    if transient_errors > 0:
+                        transient_errors = 0
+                        with self.lock:
+                            if not cancel_ev.is_set() and self._device_cancel is cancel_ev:
+                                self.device_auth["message"] = pending_msg
                     continue
                 if res == "slow_down":
-                    wait_sec += 2
+                    wait_sec = min(20, wait_sec + 2)
                     continue
                 if res == "expired":
                     with self.lock:
@@ -2185,13 +2204,21 @@ class RouterMinerDaemon:
                         expires_in=res.get("expires_in"),
                     )
                     return
-            except Exception as e:
+            except DevicePollFatalError as e:
                 with self.lock:
                     if not cancel_ev.is_set() and self._device_cancel is cancel_ev:
                         self.device_auth["status"] = "error"
                         self.device_auth["message"] = str(e)
-                self.add_log("error", f"기기 로그인 확인 실패: {e}")
+                self.add_log("error", f"기기 로그인 실패: {e}")
                 return
+            except Exception as e:
+                transient_errors += 1
+                wait_sec = min(15, wait_sec + 2)
+                if transient_errors == 1 or transient_errors % 5 == 0:
+                    self.add_log("warn", f"기기 로그인 확인 일시 네트워크 오류 — 자동 재시도 중: {e}")
+                with self.lock:
+                    if not cancel_ev.is_set() and self._device_cancel is cancel_ev:
+                        self.device_auth["message"] = "네트워크 일시 중단 — 자동 재시도 중입니다."
 
     def login_with_token(self, token: str) -> Dict[str, Any]:
         clean = token.strip()

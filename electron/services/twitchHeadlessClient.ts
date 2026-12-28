@@ -368,6 +368,13 @@ export type HeadRequestFn = (
   timeoutMs: number,
 ) => Promise<number>;
 
+export class DevicePollFatalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DevicePollFatalError';
+  }
+}
+
 export class TwitchHeadlessClient {
   private readonly clientSessionId: string;
   private readonly deviceId: string;
@@ -520,11 +527,21 @@ export class TwitchHeadlessClient {
     if (status === 200) {
       return JSON.parse(text) as TokenResponse;
     }
+    if (status === 429) {
+      return 'slow_down';
+    }
     if (status === 400) {
       const lower = text.toLowerCase();
       if (lower.includes('authorization_pending')) return 'pending';
       if (lower.includes('slow_down')) return 'slow_down';
       if (lower.includes('expired') || lower.includes('invalid device')) return 'expired';
+      if (lower.includes('access_denied')) {
+        throw new DevicePollFatalError('사용자가 Twitch 기기 승인을 거부했습니다.');
+      }
+      throw new DevicePollFatalError(`Device poll HTTP ${status}: ${text.slice(0, 180)}`);
+    }
+    if (status === 401 || status === 403 || (status >= 400 && status < 500)) {
+      throw new DevicePollFatalError(`Device poll HTTP ${status}: ${text.slice(0, 180)}`);
     }
     throw new Error(`Device poll HTTP ${status}: ${text.slice(0, 180)}`);
   }

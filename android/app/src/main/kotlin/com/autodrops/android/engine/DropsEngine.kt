@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
+import android.os.SystemClock
 import com.autodrops.android.data.StateStore
 import com.autodrops.android.domain.DropLogic
 import com.autodrops.android.model.ActivityLogEntry
@@ -21,6 +21,7 @@ import com.autodrops.android.model.MinerState
 import com.autodrops.android.model.PersistedAuth
 import com.autodrops.android.model.PersistedState
 import com.autodrops.android.model.TwitchUser
+import com.autodrops.android.network.DevicePollFatalException
 import com.autodrops.android.network.DevicePollResult
 import com.autodrops.android.network.TokenValidation
 import com.autodrops.android.network.TwitchAuthException
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,11 +40,31 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+internal class ActiveNetworkTracker<T : Any> {
+    private val active = ConcurrentHashMap.newKeySet<T>()
+
+    fun onAvailable(network: T): Boolean {
+        val wasEmpty = active.isEmpty()
+        active.add(network)
+        return wasEmpty && active.isNotEmpty()
+    }
+
+    fun onLost(network: T): Boolean {
+        active.remove(network)
+        return active.isEmpty()
+    }
+
+    fun hasTracked(): Boolean = active.isNotEmpty()
+
+    fun isOnline(liveCheck: () -> Boolean): Boolean = hasTracked() || liveCheck()
+}
 
 class DropsEngine(
     context: Context,
@@ -86,31 +108,44 @@ class DropsEngine(
     private var isSyncing = false
 
     private var deviceJob: Job? = null
+    private val devicePollWakeup = Channel<Unit>(Channel.CONFLATED)
     private var miningJob: Job? = null
     private val miningRunId = AtomicInteger(0)
 
     private val _snapshot = MutableStateFlow(AppSnapshot())
     val snapshot: StateFlow<AppSnapshot> = _snapshot.asStateFlow()
 
-    @Volatile
-    private var networkAvailable = true
+    private val networkTracker = ActiveNetworkTracker<Network>()
     private var connectivityRegistered = false
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val wasOffline = !networkAvailable
-            networkAvailable = true
-            if (wasOffline) {
+            val recovered = networkTracker.onAvailable(network)
+            if (recovered) {
                 addLog("info", "네트워크 연결이 복구되었습니다.")
             }
         }
 
         override fun onLost(network: Network) {
-            networkAvailable = false
-            addLog("warn", "네트워크 연결이 일시적으로 끊어졌습니다. 복구 대기 중...")
+            networkTracker.onLost(network)
+            if (!hasLiveInternetNetwork()) {
+                addLog("warn", "네트워크 연결이 일시적으로 끊어졌습니다. 복구 대기 중...")
+            }
         }
+    }
+
+    private fun hasLiveInternetNetwork(): Boolean = networkTracker.isOnline {
+        val cm = connectivityManager ?: return@isOnline true
+        val active = cm.activeNetwork ?: return@isOnline false
+        val caps = cm.getNetworkCapabilities(active) ?: return@isOnline false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun monotonicNowMs(): Long {
+        val rt = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        return if (rt > 0L) rt else System.currentTimeMillis()
     }
 
     private data class ClaimFailure(
@@ -140,10 +175,7 @@ class DropsEngine(
 
     private fun registerNetworkCallback() {
         runCatching {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager?.registerNetworkCallback(req, networkCallback)
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
             connectivityRegistered = true
         }
     }
@@ -371,7 +403,27 @@ class DropsEngine(
         }
     }
 
-    fun startDeviceAuth() {
+    fun nudgeDeviceAuthPoll() {
+        val shouldNudge = synchronized(stateLock) {
+            deviceJob?.isActive == true && deviceAuth.status == "pending"
+        }
+        if (shouldNudge) {
+            devicePollWakeup.trySend(Unit)
+        }
+    }
+
+    fun startDeviceAuth(forceNew: Boolean = false) {
+        if (!forceNew) {
+            val reusePending = synchronized(stateLock) {
+                deviceJob?.isActive == true &&
+                    deviceAuth.status == "pending" &&
+                    (deviceAuth.expiresAtSec ?: 0L) > (System.currentTimeMillis() / 1000L) + 30L
+            }
+            if (reusePending) {
+                nudgeDeviceAuthPoll()
+                return
+            }
+        }
         deviceJob?.cancel()
         synchronized(stateLock) {
             deviceAuth = DeviceAuthState(status = "idle", message = "인증 코드 발급 중...")
@@ -380,19 +432,21 @@ class DropsEngine(
         deviceJob = scope.launch {
             try {
                 val info = client.startDeviceAuth()
+                val pendingMessage = "twitch.tv/activate 에서 위 코드를 입력해 승인해 주세요."
                 synchronized(stateLock) {
                     deviceAuth = DeviceAuthState(
                         status = "pending",
                         userCode = info.userCode,
                         verificationUri = info.verificationUri,
                         expiresAtSec = info.expiresAtMs / 1000L,
-                        message = "twitch.tv/activate 에서 위 코드를 입력해 승인해 주세요.",
+                        message = pendingMessage,
                     )
                 }
                 emitSnapshot()
                 addLog("info", "Twitch 기기 로그인 코드 발급: ${info.userCode}")
 
                 var waitSec = info.intervalSec
+                var transientErrors = 0
                 while (isActive) {
                     if (System.currentTimeMillis() >= info.expiresAtMs) {
                         synchronized(stateLock) {
@@ -404,10 +458,58 @@ class DropsEngine(
                         emitSnapshot()
                         return@launch
                     }
-                    delay(waitSec * 1000L)
-                    when (val res = client.pollDeviceAuth(info.deviceCode)) {
-                        is DevicePollResult.Pending -> continue
-                        is DevicePollResult.SlowDown -> waitSec += 2
+                    val woken = withTimeoutOrNull(waitSec * 1000L) {
+                        devicePollWakeup.receive()
+                        true
+                    } ?: false
+                    if (woken) {
+                        delay(400L)
+                    }
+                    val res = try {
+                        client.pollDeviceAuth(info.deviceCode)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: DevicePollFatalException) {
+                        synchronized(stateLock) {
+                            deviceAuth = DeviceAuthState(
+                                status = "error",
+                                message = e.message ?: "기기 로그인 실패",
+                            )
+                        }
+                        emitSnapshot()
+                        addLog("error", "기기 로그인 실패: ${e.message}")
+                        return@launch
+                    } catch (e: Exception) {
+                        transientErrors += 1
+                        waitSec = minOf(15, waitSec + 2)
+                        if (transientErrors == 1 || transientErrors % 5 == 0) {
+                            addLog("warn", "기기 로그인 확인 일시 네트워크 오류 — 자동 재시도 중: ${e.message}")
+                        }
+                        synchronized(stateLock) {
+                            if (deviceAuth.status == "pending") {
+                                deviceAuth = deviceAuth.copy(
+                                    message = "네트워크 일시 중단 — 브라우저 승인 후 앱으로 돌아오면 자동 완료됩니다.",
+                                )
+                            }
+                        }
+                        emitSnapshot()
+                        continue
+                    }
+                    when (res) {
+                        is DevicePollResult.Pending -> {
+                            waitSec = info.intervalSec
+                            if (transientErrors > 0) {
+                                transientErrors = 0
+                                synchronized(stateLock) {
+                                    if (deviceAuth.status == "pending") {
+                                        deviceAuth = deviceAuth.copy(message = pendingMessage)
+                                    }
+                                }
+                                emitSnapshot()
+                            }
+                            continue
+                        }
+                        is DevicePollResult.SlowDown -> waitSec = minOf(20, waitSec + 2)
                         is DevicePollResult.Expired -> {
                             synchronized(stateLock) {
                                 deviceAuth = deviceAuth.copy(
@@ -416,6 +518,17 @@ class DropsEngine(
                                 )
                             }
                             emitSnapshot()
+                            return@launch
+                        }
+                        is DevicePollResult.Denied -> {
+                            synchronized(stateLock) {
+                                deviceAuth = DeviceAuthState(
+                                    status = "error",
+                                    message = res.message,
+                                )
+                            }
+                            emitSnapshot()
+                            addLog("error", "기기 로그인 거부: ${res.message}")
                             return@launch
                         }
                         is DevicePollResult.Success -> {
@@ -514,8 +627,16 @@ class DropsEngine(
         scope.launch { syncNow(quick = false, claimAfter = true) }
     }
 
-    suspend fun syncNow(quick: Boolean = false, claimAfter: Boolean = false): Boolean {
-        if (!syncMutex.tryLock()) return true
+    suspend fun syncNow(
+        quick: Boolean = false,
+        claimAfter: Boolean = false,
+        waitForLock: Boolean = false,
+    ): Boolean {
+        if (waitForLock) {
+            syncMutex.lock()
+        } else if (!syncMutex.tryLock()) {
+            return true
+        }
         synchronized(stateLock) { isSyncing = true }
         emitSnapshot()
         try {
@@ -1051,14 +1172,14 @@ class DropsEngine(
         var syncCycle = 0
         var lastProgressKey: String? = null
         var lastProgressMin = -1
-        var lastProgressAt = System.currentTimeMillis()
+        var lastProgressAt = monotonicNowMs()
         var errBackoffMs = 5_000L
 
         fun isActive(): Boolean = miningRunId.get() == runId
 
         try {
             runCatching {
-                syncNow(quick = false, claimAfter = false)
+                syncNow(quick = false, claimAfter = false, waitForLock = true)
                 claimReadyDrops(runId)
                 if (pickChannelForTarget(keepCurrent = false, runId = runId)) {
                     variantUrl = null
@@ -1067,20 +1188,20 @@ class DropsEngine(
                     lastBeaconAt = 0L
                     lastProgressKey = null
                     lastProgressMin = -1
-                    lastProgressAt = System.currentTimeMillis()
+                    lastProgressAt = monotonicNowMs()
                 }
             }.onFailure { e ->
                 addLog("warn", "초기 동기화 오류 (자동 재시도): ${e.message}")
             }
-            lastSyncAt = System.currentTimeMillis()
+            lastSyncAt = monotonicNowMs()
 
             while (isActive()) {
                 try {
-                    if (!networkAvailable) {
+                    if (!hasLiveInternetNetwork()) {
                         delay(4_000L)
                         continue
                     }
-                    val now = System.currentTimeMillis()
+                    val now = monotonicNowMs()
                     val (syncIntervalSec, phase, ch, curCampId, curDropId, userId, settingsSnap) =
                         synchronized(stateLock) {
                             LoopSnap(
@@ -1097,12 +1218,13 @@ class DropsEngine(
                     // 1) Periodic Inventory Sync & Auto-Claim
                     val waitMs = (if (phase == MinerPhase.WAITING_FOR_CAMPAIGN) 300 else syncIntervalSec) * 1000L
                     if (now - lastSyncAt >= waitMs) {
-                        cooldowns.entries.removeIf { it.value <= now }
+                        val wallNow = System.currentTimeMillis()
+                        cooldowns.entries.removeIf { it.value <= wallNow }
                         syncCycle += 1
                         val isFull = (phase == MinerPhase.WAITING_FOR_CAMPAIGN) ||
                             (phase != MinerPhase.PROBING && syncCycle % 5 == 0)
                         val syncOk = syncNow(quick = !isFull, claimAfter = false)
-                        lastSyncAt = System.currentTimeMillis()
+                        lastSyncAt = monotonicNowMs()
                         claimReadyDrops(runId)
                         if (!isActive()) break
 
@@ -1115,7 +1237,7 @@ class DropsEngine(
                                 if (lastProgressKey == pk) {
                                     if (curDrop.currentMinutesWatched > lastProgressMin) {
                                         lastProgressMin = curDrop.currentMinutesWatched
-                                        lastProgressAt = System.currentTimeMillis()
+                                        lastProgressAt = monotonicNowMs()
                                         synchronized(stateLock) {
                                             if (isActive()) miner = miner.copy(stalledCycles = 0)
                                         }
@@ -1125,7 +1247,7 @@ class DropsEngine(
                                             if (isActive()) miner = miner.copy(stalledCycles = next)
                                             next
                                         }
-                                        val elapsed = System.currentTimeMillis() - lastProgressAt
+                                        val elapsed = monotonicNowMs() - lastProgressAt
                                         if (stalled >= 5 && elapsed >= 6L * 60_000L) {
                                             cooldowns[ch.login.lowercase()] = System.currentTimeMillis() + 15L * 60_000L
                                             addLog("warn", "${ch.login} ${elapsed / 60_000L}분(${stalled}회) 진행도 미증가 — 15분 쿨다운 후 전환")
@@ -1134,7 +1256,7 @@ class DropsEngine(
                                                 variantFetchedAt = 0L
                                                 lastHlsAt = 0L
                                                 lastBeaconAt = 0L
-                                                lastProgressAt = System.currentTimeMillis()
+                                                lastProgressAt = monotonicNowMs()
                                             }
                                             delay(2_000L)
                                             continue
@@ -1143,7 +1265,7 @@ class DropsEngine(
                                 } else {
                                     lastProgressKey = pk
                                     lastProgressMin = curDrop.currentMinutesWatched
-                                    lastProgressAt = System.currentTimeMillis()
+                                    lastProgressAt = monotonicNowMs()
                                     synchronized(stateLock) {
                                         if (isActive()) miner = miner.copy(stalledCycles = 0)
                                     }
@@ -1158,7 +1280,7 @@ class DropsEngine(
                             lastBeaconAt = 0L
                             lastProgressKey = null
                             lastProgressMin = -1
-                            lastProgressAt = System.currentTimeMillis()
+                            lastProgressAt = monotonicNowMs()
                         }
                     }
 
@@ -1177,7 +1299,7 @@ class DropsEngine(
                                         lastHlsAt = 0L
                                         lastBeaconAt = 0L
                                         lastSessionAt = 0L
-                                        lastProgressAt = System.currentTimeMillis()
+                                        lastProgressAt = monotonicNowMs()
                                     }
                                     return@runCatching
                                 }
@@ -1196,10 +1318,10 @@ class DropsEngine(
                                         lastHlsAt = 0L
                                         lastBeaconAt = 0L
                                         lastSessionAt = 0L
-                                        lastProgressAt = System.currentTimeMillis()
+                                        lastProgressAt = monotonicNowMs()
                                     }
                                 } else {
-                                    val updated = if (ch.fromDropsDirectory) live!!.copy(fromDropsDirectory = true) else live!!
+                                    val updated = if (ch.fromDropsDirectory) live.copy(fromDropsDirectory = true) else live
                                     synchronized(stateLock) {
                                         if (isActive()) miner = miner.copy(activeChannel = updated)
                                     }
@@ -1221,7 +1343,7 @@ class DropsEngine(
                                         lastHlsAt = 0L
                                         lastBeaconAt = 0L
                                         lastSessionAt = 0L
-                                        lastProgressAt = System.currentTimeMillis()
+                                        lastProgressAt = monotonicNowMs()
                                     }
                                 } else if (live != null) {
                                     synchronized(stateLock) {
@@ -1298,7 +1420,12 @@ class DropsEngine(
                     // 4) Minute-Watched GQL sendSpadeEvents + Beacon (every 59s)
                     if ((phase == MinerPhase.WATCHING || phase == MinerPhase.PROBING) && ch != null && (now - lastBeaconAt >= 59_000L)) {
                         lastBeaconAt = now
-                        if (userId.isBlank() || ch.streamId.isBlank() || ch.id.isBlank()) {
+                        var effectiveUserId = userId
+                        if (effectiveUserId.isBlank() && !synchronized(stateLock) { accessToken.isNullOrBlank() }) {
+                            runCatching { ensureValidToken() }
+                            effectiveUserId = synchronized(stateLock) { user?.id ?: "" }
+                        }
+                        if (effectiveUserId.isBlank() || ch.streamId.isBlank() || ch.id.isBlank()) {
                             synchronized(stateLock) {
                                 if (isActive()) miner = miner.copy(beaconStatus = "NO_IDS")
                             }
@@ -1312,7 +1439,7 @@ class DropsEngine(
                                     login = ch.login,
                                     streamId = ch.streamId,
                                     broadcasterId = ch.id,
-                                    userId = userId,
+                                    userId = effectiveUserId,
                                     gameName = ch.gameName,
                                     gameId = ch.gameId,
                                     token = tok,
@@ -1373,7 +1500,7 @@ class DropsEngine(
                                                             campChanged = true
                                                             lastProgressMin = sess.currentMinutesWatched
                                                             lastProgressKey = "${c.id}:${d.id}"
-                                                            lastProgressAt = System.currentTimeMillis()
+                                                            lastProgressAt = monotonicNowMs()
                                                             if (d.id == activeDropId) {
                                                                 miner = miner.copy(
                                                                     stalledCycles = 0,

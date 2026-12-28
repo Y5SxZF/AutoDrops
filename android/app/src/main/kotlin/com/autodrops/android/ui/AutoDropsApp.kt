@@ -9,6 +9,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -58,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -65,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.autodrops.android.engine.DropsEngine
 import com.autodrops.android.model.DeviceAuthState
@@ -123,9 +129,20 @@ fun AutoDropsApp(engine: DropsEngine) {
     val scope = rememberCoroutineScope()
     val snap by engine.snapshot.collectAsState()
 
-    var currentTab by remember { mutableIntStateOf(0) }
-    var loginDialogOpen by remember { mutableStateOf(false) }
-    var selectedCampaignId by remember { mutableStateOf<String?>(null) }
+    var currentTab by rememberSaveable { mutableIntStateOf(0) }
+    var loginDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var selectedCampaignId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, engine) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                engine.nudgeDeviceAuthPoll()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -147,12 +164,10 @@ fun AutoDropsApp(engine: DropsEngine) {
     }
 
     val openUrl: (String) -> Unit = { url ->
-        runCatching {
-            val uri = Uri.parse(url)
-            if (uri.scheme == "https") {
-                context.startActivity(Intent(Intent.ACTION_VIEW, uri))
-            }
-        }
+        openInExternalBrowser(context, url, preferBrowserOnly = false)
+    }
+    val openActivateUrl: (String) -> Unit = { url ->
+        openInExternalBrowser(context, url, preferBrowserOnly = true)
     }
 
     val selectedCampaign = selectedCampaignId?.let { id -> snap.campaigns.firstOrNull { it.id == id } }
@@ -279,15 +294,16 @@ fun AutoDropsApp(engine: DropsEngine) {
     if (loginDialogOpen) {
         DeviceAuthDialog(
             state = snap.deviceAuth,
-            onDismiss = {
+            onDismiss = { loginDialogOpen = false },
+            onCancel = {
                 loginDialogOpen = false
-                if (snap.deviceAuth.status == "pending") engine.cancelDeviceAuth()
+                engine.cancelDeviceAuth()
             },
-            onRetry = { engine.startDeviceAuth() },
+            onRetry = { engine.startDeviceAuth(forceNew = true) },
             onCopyAndOpen = { code, uri ->
                 copyToClipboard(context, "Twitch 코드", code)
                 Toast.makeText(context, "코드가 복사되었습니다. 브라우저에 붙여넣어 승인하세요.", Toast.LENGTH_SHORT).show()
-                openUrl(uri)
+                openActivateUrl(uri)
             },
             onCopy = { code ->
                 copyToClipboard(context, "Twitch 코드", code)
@@ -317,6 +333,7 @@ fun AutoDropsApp(engine: DropsEngine) {
 private fun DeviceAuthDialog(
     state: DeviceAuthState,
     onDismiss: () -> Unit,
+    onCancel: () -> Unit,
     onRetry: () -> Unit,
     onCopyAndOpen: (String, String) -> Unit,
     onCopy: (String) -> Unit,
@@ -339,7 +356,10 @@ private fun DeviceAuthDialog(
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(dismissOnClickOutside = false),
+    ) {
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = BgSurface,
@@ -406,14 +426,31 @@ private fun DeviceAuthDialog(
                             Spacer(Modifier.width(6.dp))
                             Text("코드만 복사", color = TextPrimary)
                         }
+                        Text(
+                            text = "$uri\nTwitch 앱이 아닌 웹 브라우저에서 열어 주세요.",
+                            modifier = Modifier.fillMaxWidth(),
+                            fontSize = 11.sp,
+                            color = TextMuted,
+                            textAlign = TextAlign.Center,
+                        )
                         val rem = ((state.expiresAtSec ?: nowSec) - nowSec).coerceAtLeast(0L)
                         Text(
-                            text = "승인 대기 중 · 남은 시간 ${rem / 60}:${"%02d".format(rem % 60)}",
+                            text = if (state.message.isNotBlank()) {
+                                "${state.message}\n남은 시간 ${rem / 60}:${"%02d".format(rem % 60)}"
+                            } else {
+                                "승인 대기 중 · 남은 시간 ${rem / 60}:${"%02d".format(rem % 60)}"
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             fontSize = 12.sp,
                             color = TextSecondary,
                             textAlign = TextAlign.Center,
                         )
+                        TextButton(
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                            onClick = onCancel,
+                        ) {
+                            Text("인증 취소", fontSize = 12.sp, color = TextMuted)
+                        }
                     }
                     "success" -> {
                         Text("로그인 완료! 잠시 후 창이 닫힙니다.", color = EmeraldBright, fontWeight = FontWeight.Bold)
@@ -600,4 +637,61 @@ fun PillBadge(text: String, bg: Color, border: Color, fg: Color) {
 fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun openInExternalBrowser(context: Context, url: String, preferBrowserOnly: Boolean) {
+    val uri = runCatching { Uri.parse(url) }.getOrNull()
+    if (uri == null || uri.scheme != "https") return
+
+    if (preferBrowserOnly) {
+        val preferredPkgs = listOf(
+            "com.android.chrome",
+            "com.sec.android.app.sbrowser",
+            "com.naver.whale",
+            "org.mozilla.firefox",
+            "com.microsoft.emmx",
+        )
+        val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        val candidates = runCatching {
+            val pm = context.packageManager
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    probeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+            resolved.mapNotNull { it.activityInfo?.packageName }
+                .distinct()
+                .filter { pkg -> pkg != context.packageName && !pkg.contains("twitch", ignoreCase = true) }
+        }.getOrDefault(emptyList())
+
+        val chosenPkg = preferredPkgs.firstOrNull { it in candidates } ?: candidates.firstOrNull()
+        if (chosenPkg != null) {
+            val launched = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, uri)
+                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .setPackage(chosenPkg)
+                context.startActivity(intent)
+            }.isSuccess
+            if (launched) return
+        }
+    }
+
+    val fallbackOk = runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }.isSuccess
+    if (!fallbackOk) {
+        Toast.makeText(
+            context,
+            "브라우저를 열 수 없습니다. 웹 브라우저에서 직접 $url 을 열어 주세요.",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
 }

@@ -190,10 +190,11 @@ jobs:
           - \`SHA256SUMS.txt\` — 배포 파일 SHA-256 체크섬
 
           ### 주요 변경 사항 / Highlights
-          - **신규 드롭스 자동 탐색(\`probing\`)**: 진행 가능한 무료 드롭스가 없을 때 관심 게임(\`tarkovWatchlistAutoStart\` + \`enabledGameNames\`)의 \`DROPS_ENABLED\` 방송에 3분간 탐색 신호를 보내고, \`dropCurrentSession\`에 새 드롭스가 잡히면 즉시 인벤토리를 동기화해 \`watching\`으로 전환(미감지 시 20분 쿨다운). 타르코프 일차 캠페인(\`Day 2+\`)처럼 공개 조회에 누락되는 캠페인도 자동 감지
-          - **계정 연동 상태 정확도 개선**: \`CHANNEL_LIVE_AND_DROPS_QUERY\`에 \`self { isAccountConnected }\` 및 인증 토큰을 전달해 연동된 캠페인(예: Sub Reward)이 정확히 \`연동됨\`으로 표시
-          - **완료된 보조 드롭 상태 표시 보호**: 같은 캠페인의 완료된 보조 드롭(예: Quest Drops)이 현재 시청 중인 드롭의 상태 텍스트를 덮어쓰지 않도록 수정
-          - **초경량 무영상(Streamless) 엔진 통합**: Android / Windows PC / OpenWrt 모두 \`TV Device OAuth + 160p30 멀티청크 HLS HEAD + GQL sendSpadeEvents & Beacon + dropCurrentSession 실시간 폴링 + 자동 수령\` 동일 프로토콜 사용
+          - **Android 오프라인 영구 잠금 해결**: \`NetworkCallback\`을 \`registerDefaultNetworkCallback\` + 활성 네트워크 집합 추적 + 실시간 \`activeNetwork\` 재검증으로 교체해 Wi-Fi/5G 전환·VPN·듀얼SIM 환경에서 진행이 멈추던 버그 수정
+          - **Android 화면 꺼짐·Doze 방어 강화**: \`PARTIAL_WAKE_LOCK\`(10분 타임아웃, 4분 주기 자동 갱신) + \`WifiLock\`을 모든 실행 단계(\`SYNCING\`/\`WAITING_FOR_CAMPAIGN\` 포함)에서 유지하고, 루프 타이머에 \`SystemClock.elapsedRealtime()\` 단조 시계를 적용해 백그라운드 동결 방지
+          - **동기화 경합·\`NO_IDS\` 자가 복구**: 시작 직후 \`syncNow\` 경합을 대기하도록 수정하고(Android & PC), Beacon 전송 전 \`userId\` 누락 시 토큰 재검증으로 자동 복구
+          - **데스크탑 Chrome User-Agent 통일**: Android 클라이언트의 \`BROWSER_UA\`를 검증된 PC/공유기와 동일한 데스크탑 Chrome UA로 통일
+          - **3개 플랫폼 기기 로그인 복원력 강화**: 브라우저/2FA 전환 중 일시적 네트워크 오류(\`IOException\`/5xx)에도 폴링을 중단하지 않고 자동 재시도하며, HTTP 429(\`slow_down\`)와 치명적 오류(\`access_denied\`/4xx)를 분리 처리. Android는 \`ON_RESUME\` 즉시 폴링 깨우기, \`rememberSaveable\` 상태 유지, 공식 Twitch 앱 가로채기를 피하는 웹 브라우저 우선 열기 지원
           - **보안 주의**: OpenWrt 웹 대시보드 포트는 내부망(LAN) 전용이며 직접 지정해야 합니다. 절대 WAN으로 외부 노출하지 마세요.
           - **타르코프 연동**: 인게임 수령을 위해 BSG 프로필(\`https://www.escapefromtarkov.com/profile\`)에서 Twitch 계정을 먼저 연동하세요.
           EOF

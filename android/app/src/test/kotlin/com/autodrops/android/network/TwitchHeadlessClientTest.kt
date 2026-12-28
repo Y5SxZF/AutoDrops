@@ -254,4 +254,36 @@ class TwitchHeadlessClientTest {
         assertEquals("OAuth tok-xyz", chReq.getHeader("Authorization"))
         assertTrue(chReq.body.readUtf8().contains("isAccountConnected"))
     }
+
+    @Test
+    fun usesDesktopChromeUserAgent() {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"data":{"currentUser":{"dropCurrentSession":{"dropID":"d1","currentMinutesWatched":5,"channel":{"id":"123"}}}}}""",
+            ),
+        )
+        client.fetchCurrentDropSession("tok", "123")
+        val ua = server.takeRequest().getHeader("User-Agent") ?: ""
+        assertTrue(ua.contains("Windows NT 10.0"))
+        assertFalse(ua.contains("Mobile"))
+    }
+
+    @Test
+    fun classifiesPollDeviceAuthResponses() {
+        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"message":"rate limited"}"""))
+        assertEquals(DevicePollResult.SlowDown, client.pollDeviceAuth("code-1"))
+
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"message":"access_denied"}"""))
+        val denied = client.pollDeviceAuth("code-2")
+        assertTrue(denied is DevicePollResult.Denied)
+
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"message":"forbidden"}"""))
+        val fatalErr = runCatching { client.pollDeviceAuth("code-3") }.exceptionOrNull()
+        assertTrue(fatalErr is DevicePollFatalException)
+
+        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"message":"unavailable"}"""))
+        val transientErr = runCatching { client.pollDeviceAuth("code-4") }.exceptionOrNull()
+        assertNotNull(transientErr)
+        assertFalse(transientErr is DevicePollFatalException)
+    }
 }
