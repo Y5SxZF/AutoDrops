@@ -68,6 +68,29 @@ export function isTarkovGame(gameName: string | null | undefined): boolean {
   return n === 'escape from tarkov' || n.startsWith('escape from tarkov:');
 }
 
+export function getWatchedGames(
+  settings: Pick<AppSettings, 'tarkovWatchlistAutoStart' | 'enabledGameNames'>,
+): string[] {
+  const games: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: unknown) => {
+    if (typeof name !== 'string') return;
+    const cleaned = name.trim();
+    const norm = normalizeGameName(cleaned);
+    if (cleaned && !seen.has(norm)) {
+      seen.add(norm);
+      games.push(cleaned);
+    }
+  };
+  if (settings.tarkovWatchlistAutoStart) {
+    add('Escape from Tarkov');
+  }
+  for (const g of settings.enabledGameNames ?? []) {
+    add(g);
+  }
+  return games;
+}
+
 export function normalizeDrop(
   rawDrop: any,
   existing?: Partial<TimeBasedDrop>,

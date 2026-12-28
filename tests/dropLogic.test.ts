@@ -5,6 +5,7 @@ import {
   extractGqlResponsesFromPayload,
   getClaimableDrops,
   getNextFarmableDrop,
+  getWatchedGames,
   isAllowedTwitchNavigationUrl,
   isExactOrigin,
   isTarkovGame,
@@ -632,5 +633,14 @@ describe('dropLogic', () => {
     expect(
       isWatchdogChannelValid(jpChannel, camp, { blockedChannels: ['fps_shaka'] }),
     ).toBe(false);
+  });
+
+  it('deduplicates watched games with Escape from Tarkov first when watchlist enabled', () => {
+    expect(
+      getWatchedGames({
+        tarkovWatchlistAutoStart: true,
+        enabledGameNames: ['War Thunder', 'escape from tarkov', '  war thunder  ', ''],
+      }),
+    ).toEqual(['Escape from Tarkov', 'War Thunder']);
   });
 });

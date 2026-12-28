@@ -191,4 +191,86 @@ describe('TwitchHeadlessClient', () => {
       client.destroy();
     }
   });
+
+  it('filters null-game badge drops and mismatched games in fetchGamePreview while passing auth token', async () => {
+    const seenHeaders: Array<string | undefined> = [];
+    const seenQueries: string[] = [];
+
+    const client = new TwitchHeadlessClient({
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const headers = init?.headers as Record<string, string>;
+        seenHeaders.push(headers.Authorization);
+        seenQueries.push(String(body.query ?? ''));
+        if (String(body.query).includes('GameDropsStreams')) {
+          return jsonResponse({
+            data: {
+              game: {
+                id: '66366',
+                name: 'War Thunder',
+                displayName: 'War Thunder',
+                streams: {
+                  edges: [
+                    {
+                      node: {
+                        id: 's1',
+                        title: 'WT Drops',
+                        viewersCount: 100,
+                        broadcaster: { id: 'b1', login: 'wt_ch', displayName: 'WT_CH' },
+                        freeformTags: [{ name: 'DropsEnabled' }],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        return jsonResponse({
+          data: {
+            user: {
+              id: 'b1',
+              login: 'wt_ch',
+              displayName: 'WT_CH',
+              stream: {
+                id: 's1',
+                title: 'WT Drops',
+                viewersCount: 100,
+                game: { id: '66366', name: 'War Thunder', displayName: 'War Thunder' },
+                freeformTags: [{ name: 'DropsEnabled' }],
+              },
+            },
+            channel: {
+              id: 'b1',
+              name: 'wt_ch',
+              viewerDropCampaigns: [
+                { id: 'badge-only', name: 'AztecEagles1', game: null },
+                {
+                  id: 'real-wt',
+                  name: 'WT Event',
+                  self: { isAccountConnected: true },
+                  game: { id: '66366', name: 'War Thunder', displayName: 'War Thunder' },
+                },
+                {
+                  id: 'other-game',
+                  name: 'Rust Event',
+                  game: { id: '263490', name: 'Rust', displayName: 'Rust' },
+                },
+              ],
+            },
+          },
+        });
+      },
+    });
+
+    try {
+      const { rawCampaigns, streams } = await client.fetchGamePreview('War Thunder', 'tok-xyz', 10);
+      expect(streams).toHaveLength(1);
+      expect(rawCampaigns.map((c: any) => c.id)).toEqual(['real-wt']);
+      expect(seenHeaders[1]).toBe('OAuth tok-xyz');
+      expect(seenQueries[1]).toContain('isAccountConnected');
+    } finally {
+      client.destroy();
+    }
+  });
 });

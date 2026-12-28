@@ -55,6 +55,8 @@ MIN_STALL_ELAPSED_SEC = 360
 MAX_CLAIM_RETRIES = 5
 BEACON_CACHE_OK_TTL_SEC = 6 * 3600
 BEACON_CACHE_FALLBACK_TTL_SEC = 300
+PROBE_DURATION_SEC = 180
+PROBE_COOLDOWN_SEC = 1200
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "autoClaim": True,
@@ -308,6 +310,7 @@ CHANNEL_LIVE_AND_DROPS_QUERY = """query ChannelLiveAndDrops($login: String!) {
       accountLinkURL
       game { id name displayName boxArtURL(width: 144, height: 192) }
       allow { isEnabled channels { id name displayName } }
+      self { isAccountConnected }
       timeBasedDrops {
         id
         name
@@ -437,6 +440,26 @@ def normalize_game_name(name: Optional[str]) -> str:
 def is_tarkov_game(name: Optional[str]) -> bool:
     n = normalize_game_name(name)
     return n == "escape from tarkov" or n.startswith("escape from tarkov:")
+
+
+def get_watched_games(settings: Dict[str, Any]) -> List[str]:
+    games: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(name: Any) -> None:
+        if not isinstance(name, str):
+            return
+        cleaned = name.strip()
+        norm = normalize_game_name(cleaned)
+        if cleaned and norm not in seen:
+            seen.add(norm)
+            games.append(cleaned)
+
+    if settings.get("tarkovWatchlistAutoStart", True):
+        _add("Escape from Tarkov")
+    for g in settings.get("enabledGameNames", []) or []:
+        _add(g)
+    return games
 
 
 def is_time_window_active(
@@ -1271,16 +1294,41 @@ class TwitchHeadlessClient:
             }
         return live, raw_camps
 
-    def fetch_public_tarkov_preview(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        streams = self.fetch_game_drops_streams("Escape from Tarkov", 20)
+    def fetch_game_preview(
+        self,
+        game_name: str,
+        token: Optional[str] = None,
+        limit: int = 20,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        streams = self.fetch_game_drops_streams(game_name, limit)
+        target_norm = normalize_game_name(game_name)
         raw_camps: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
         for s in streams[:3]:
             try:
-                _, camps = self.fetch_channel_live_and_campaigns(s["login"])
-                raw_camps.extend(camps)
+                _, camps = self.fetch_channel_live_and_campaigns(s["login"], token=token)
+                for c in camps:
+                    if not isinstance(c, dict) or not c.get("id"):
+                        continue
+                    cid = str(c["id"])
+                    if cid in seen_ids:
+                        continue
+                    g_obj = c.get("game")
+                    if not isinstance(g_obj, dict):
+                        continue
+                    c_gnorm = normalize_game_name(g_obj.get("name") or g_obj.get("displayName"))
+                    if not c_gnorm or c_gnorm != target_norm:
+                        continue
+                    seen_ids.add(cid)
+                    raw_camps.append(c)
             except Exception:
                 pass
         return raw_camps, streams
+
+    def fetch_public_tarkov_preview(
+        self, token: Optional[str] = None
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        return self.fetch_game_preview("Escape from Tarkov", token=token, limit=20)
 
     def fetch_full_account_data(
         self,
@@ -1781,6 +1829,9 @@ class RouterMinerDaemon:
         self.logs: List[Dict[str, str]] = []
         self.cooldowns: Dict[str, float] = {}
         self._claim_failures: Dict[str, Dict[str, Any]] = {}
+        self._probe_cooldowns: Dict[str, float] = {}
+        self._probe_game: Optional[str] = None
+        self._probe_started_at: float = 0.0
         self.is_syncing = False
 
         self.device_auth: Dict[str, Any] = {
@@ -1994,21 +2045,67 @@ class RouterMinerDaemon:
 
     def refresh_public_tarkov_preview(self) -> bool:
         try:
-            raw_camps, streams = self.client.fetch_public_tarkov_preview()
             with self.lock:
-                self.public_raw_campaigns = raw_camps
-                self.tarkov_live_channels = streams
+                watched = get_watched_games(self.settings)
+                auth_token = self.access_token
+            scan_games = list(watched)
+            if not any(is_tarkov_game(g) for g in scan_games):
+                scan_games.insert(0, "Escape from Tarkov")
+
+            merged_raw: List[Dict[str, Any]] = []
+            seen_ids: Set[str] = set()
+            tarkov_streams: List[Dict[str, Any]] = []
+            total_streams = 0
+            any_ok = False
+            last_err: Optional[Exception] = None
+
+            for g in scan_games:
+                try:
+                    limit = 20 if is_tarkov_game(g) else 10
+                    if is_tarkov_game(g):
+                        camps, streams = self.client.fetch_public_tarkov_preview(token=auth_token)
+                    else:
+                        camps, streams = self.client.fetch_game_preview(
+                            g, token=auth_token, limit=limit
+                        )
+                    any_ok = True
+                    total_streams += len(streams)
+                    if is_tarkov_game(g):
+                        tarkov_streams = streams
+                    g_norm = normalize_game_name(g)
+                    for c in camps:
+                        if not isinstance(c, dict) or not c.get("id"):
+                            continue
+                        g_obj = c.get("game")
+                        if not isinstance(g_obj, dict):
+                            continue
+                        c_gnorm = normalize_game_name(g_obj.get("name") or g_obj.get("displayName"))
+                        if not c_gnorm or c_gnorm != g_norm:
+                            continue
+                        cid = str(c["id"])
+                        if cid not in seen_ids:
+                            seen_ids.add(cid)
+                            merged_raw.append(c)
+                except Exception as ge:
+                    last_err = ge
+
+            if not any_ok:
+                raise last_err or RuntimeError("관심 게임 공개 조회 실패")
+
+            with self.lock:
+                self.public_raw_campaigns = merged_raw
+                self.tarkov_live_channels = tarkov_streams
                 if not self.access_token:
                     self.campaigns = merge_campaigns(
-                        [], [], [], raw_camps, self.settings.get("campaignPriorityOrder", [])
+                        [], [], [], merged_raw, self.settings.get("campaignPriorityOrder", [])
                     )
             self.add_log(
                 "info",
-                f"실시간 타르코프 공개 조회: {len(raw_camps)}개 캠페인 항목 / Drops 방송 {len(streams)}개",
+                f"실시간 관심 게임 공개 조회 ({', '.join(scan_games)}): 캠페인 {len(merged_raw)}개 / Drops 방송 {total_streams}개",
             )
             return True
         except Exception as e:
-            self.add_log("warn", f"타르코프 공개 드롭스 조회 실패: {e}")
+            self.add_log("warn", f"관심 게임 공개 드롭스 조회 실패: {e}")
             return False
 
     def start_device_auth(self) -> Dict[str, Any]:
@@ -2163,6 +2260,7 @@ class RouterMinerDaemon:
             self.campaigns = merge_campaigns(
                 [], [], [], self.public_raw_campaigns, self.settings.get("campaignPriorityOrder", [])
             )
+            self._probe_cooldowns.clear()
         self._persist()
         self.add_log("info", "Twitch 계정에서 로그아웃되었습니다.")
 
@@ -2341,6 +2439,8 @@ class RouterMinerDaemon:
             self.miner["activeChannel"] = None
             self.miner["nextSyncAt"] = None
             self.miner["stalledCycles"] = 0
+            self._probe_game = None
+            self._probe_started_at = 0.0
         self.add_log("info", "자동 드롭스 파밍을 중지했습니다.")
 
     def _claim_with_refresh(self, drop_instance_id: str) -> Dict[str, Any]:
@@ -2533,28 +2633,121 @@ class RouterMinerDaemon:
         self, keep_current: bool = False, stop_ev: Optional[threading.Event] = None
     ) -> Tuple[bool, bool]:
         """Return (has_target_channel, target_changed)."""
+        now_ts = time.time()
         with self.lock:
             if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
                 return False, False
-            target = select_next_target_campaign(self.campaigns, self.settings, time.time())
+            target = select_next_target_campaign(self.campaigns, self.settings, now_ts)
             active_ch = self.miner.get("activeChannel")
+            cur_phase = self.miner.get("phase")
             cur_camp_id = self.miner.get("currentCampaignId")
+            probe_game = self._probe_game
+            probe_started_at = self._probe_started_at
             settings_snap = _clone_settings(self.settings)
             cooldowns_snap = dict(self.cooldowns)
+            probe_cd_snap = dict(self._probe_cooldowns)
 
         if not target:
+            if (
+                keep_current
+                and cur_phase == "probing"
+                and active_ch
+                and probe_game
+                and (now_ts - probe_started_at) < PROBE_DURATION_SEC
+            ):
+                return True, False
+
+            if probe_game and (now_ts - probe_started_at) >= PROBE_DURATION_SEC:
+                with self.lock:
+                    self._probe_cooldowns[normalize_game_name(probe_game)] = now_ts + PROBE_COOLDOWN_SEC
+                    probe_cd_snap = dict(self._probe_cooldowns)
+                    self._probe_game = None
+                    self._probe_started_at = 0.0
+                self.add_log("info", f"[{probe_game}] 신규 드롭스 미감지 — {PROBE_COOLDOWN_SEC // 60}분 후 재탐색")
+
+            auth_token = self._get_token()
+            blocked = {
+                c.strip().lower()
+                for c in settings_snap.get("blockedChannels", [])
+                if c and c.strip()
+            }
+            pref_order = [
+                c.strip().lower()
+                for c in settings_snap.get("preferredChannels", [])
+                if c and c.strip()
+            ]
+            pref_index = {login: idx for idx, login in enumerate(pref_order)}
+
+            for g in get_watched_games(settings_snap):
+                if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
+                    return False, False
+                g_norm = normalize_game_name(g)
+                if probe_cd_snap.get(g_norm, 0.0) > now_ts:
+                    continue
+                try:
+                    cands = self.client.fetch_game_drops_streams(g, 10)
+                except Exception:
+                    continue
+                eligible = [
+                    ch
+                    for ch in cands
+                    if str(ch.get("login") or "").lower()
+                    and str(ch.get("login") or "").lower() not in blocked
+                    and cooldowns_snap.get(str(ch.get("login") or "").lower(), 0.0) <= now_ts
+                ]
+                eligible.sort(
+                    key=lambda ch: (
+                        pref_index.get(str(ch.get("login") or "").lower(), 10**9),
+                        -_safe_int(ch.get("viewersCount"), 0),
+                    )
+                )
+                for cand in eligible[:4]:
+                    if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
+                        return False, False
+                    try:
+                        live, _ = self.client.fetch_channel_live_and_campaigns(
+                            cand["login"], token=auth_token
+                        )
+                        if not live:
+                            continue
+                        if cand.get("fromDropsDirectory"):
+                            live["fromDropsDirectory"] = True
+                        live_gnorm = normalize_game_name(live.get("gameName"))
+                        if live_gnorm and live_gnorm != g_norm:
+                            continue
+                        with self.lock:
+                            if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
+                                return False, False
+                            self._probe_game = g
+                            self._probe_started_at = time.time()
+                            self.miner["phase"] = "probing"
+                            self.miner["currentCampaignId"] = None
+                            self.miner["currentDropId"] = None
+                            self.miner["activeChannel"] = live
+                            self.miner["statusText"] = f"[{g}] 신규 드롭스 자동 탐색 중 ({live['displayName']})"
+                            self.miner["stalledCycles"] = 0
+                        self.add_log("info", f"[{g}] 신규 드롭스 자동 탐색 시작: {live['displayName']}")
+                        return True, True
+                    except Exception:
+                        continue
+
             with self.lock:
                 if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
                     return False, False
+                self._probe_game = None
+                self._probe_started_at = 0.0
                 self.miner["phase"] = "waiting_for_campaign"
                 self.miner["currentCampaignId"] = None
                 self.miner["currentDropId"] = None
                 self.miner["activeChannel"] = None
-                self.miner["statusText"] = "진행 가능한 무료 시청 드롭스 없음 — 5분마다 새 캠페인(타르코프 포함) 감시 중"
+                self.miner["statusText"] = "진행 가능한 무료 시청 드롭스 없음 — 관심 게임 주기 탐색 중"
             return False, True
 
         camp, drop = target
-        if keep_current and active_ch and cur_camp_id == camp["id"]:
+        with self.lock:
+            self._probe_game = None
+            self._probe_started_at = 0.0
+        if keep_current and active_ch and cur_phase == "watching" and cur_camp_id == camp["id"]:
             with self.lock:
                 if stop_ev is not None and (stop_ev.is_set() or self._mining_stop is not stop_ev):
                     return False, False
@@ -2700,7 +2893,9 @@ class RouterMinerDaemon:
                     if now - last_sync_ts >= effective_wait:
                         self._prune_cooldowns(now)
                         sync_cycle += 1
-                        is_full = (phase == "waiting_for_campaign") or (sync_cycle % 5 == 0)
+                        is_full = (phase == "waiting_for_campaign") or (
+                            phase != "probing" and sync_cycle % 5 == 0
+                        )
                         sync_res = self.sync_now(quick=not is_full)
                         last_sync_ts = time.time()
                         sync_ok = bool(sync_res.get("ok")) and not sync_res.get("alreadySyncing")
@@ -2781,35 +2976,82 @@ class RouterMinerDaemon:
                     if not _is_active():
                         break
 
-                    # 2) While watching: Channel Watchdog (30s)
-                    if phase == "watching" and ch and (now - last_watchdog_ts >= 30):
+                    # 2) While watching or probing: Channel Watchdog (30s)
+                    if phase in ("watching", "probing") and ch and (now - last_watchdog_ts >= 30):
                         last_watchdog_ts = now
                         try:
-                            auth_token = self._get_token()
-                            live, _ = self.client.fetch_channel_live_and_campaigns(
-                                ch["login"], token=auth_token
-                            )
-                            if live and ch.get("fromDropsDirectory"):
-                                live["fromDropsDirectory"] = True
-                            with self.lock:
-                                camp = next((c for c in self.campaigns if c["id"] == cur_camp_id), None)
-                            if not is_watchdog_channel_valid(live, camp, settings_snap):
+                            if phase == "probing":
                                 with self.lock:
-                                    self.cooldowns[ch["login"]] = time.time() + 10 * 60
-                                self.add_log("warn", f"{ch['login']} 오프라인/게임 변경/Drops 비활성 감지 — 새 채널로 전환합니다.")
-                                _, changed = self._pick_channel_for_target(keep_current=False, stop_ev=stop_ev)
-                                if changed:
-                                    variant_url = None
-                                    variant_fetched_at = 0.0
-                                    last_hls_ts = 0.0
-                                    last_beacon_ts = 0.0
-                                    last_session_ts = 0.0
-                                    last_progress_ts = time.time()
-                                continue
-                            with self.lock:
-                                if _is_active():
-                                    self.miner["activeChannel"] = live
-                            ch = live
+                                    p_game = self._probe_game
+                                    p_started = self._probe_started_at
+                                if not p_game or (time.time() - p_started) >= PROBE_DURATION_SEC:
+                                    _, changed = self._pick_channel_for_target(keep_current=False, stop_ev=stop_ev)
+                                    if changed:
+                                        variant_url = None
+                                        variant_fetched_at = 0.0
+                                        last_hls_ts = 0.0
+                                        last_beacon_ts = 0.0
+                                        last_session_ts = 0.0
+                                        last_progress_ts = time.time()
+                                    continue
+                                auth_token = self._get_token()
+                                live, _ = self.client.fetch_channel_live_and_campaigns(
+                                    ch["login"], token=auth_token
+                                )
+                                blocked = {
+                                    c.strip().lower()
+                                    for c in settings_snap.get("blockedChannels", [])
+                                    if c and c.strip()
+                                }
+                                valid_probe = (
+                                    live is not None
+                                    and str(live.get("login") or "").lower() not in blocked
+                                    and normalize_game_name(live.get("gameName")) == normalize_game_name(p_game)
+                                )
+                                if not valid_probe:
+                                    with self.lock:
+                                        self.cooldowns[ch["login"]] = time.time() + 10 * 60
+                                    _, changed = self._pick_channel_for_target(keep_current=False, stop_ev=stop_ev)
+                                    if changed:
+                                        variant_url = None
+                                        variant_fetched_at = 0.0
+                                        last_hls_ts = 0.0
+                                        last_beacon_ts = 0.0
+                                        last_session_ts = 0.0
+                                        last_progress_ts = time.time()
+                                    continue
+                                if ch.get("fromDropsDirectory"):
+                                    live["fromDropsDirectory"] = True
+                                with self.lock:
+                                    if _is_active():
+                                        self.miner["activeChannel"] = live
+                                ch = live
+                            else:
+                                auth_token = self._get_token()
+                                live, _ = self.client.fetch_channel_live_and_campaigns(
+                                    ch["login"], token=auth_token
+                                )
+                                if live and ch.get("fromDropsDirectory"):
+                                    live["fromDropsDirectory"] = True
+                                with self.lock:
+                                    camp = next((c for c in self.campaigns if c["id"] == cur_camp_id), None)
+                                if not is_watchdog_channel_valid(live, camp, settings_snap):
+                                    with self.lock:
+                                        self.cooldowns[ch["login"]] = time.time() + 10 * 60
+                                    self.add_log("warn", f"{ch['login']} 오프라인/게임 변경/Drops 비활성 감지 — 새 채널로 전환합니다.")
+                                    _, changed = self._pick_channel_for_target(keep_current=False, stop_ev=stop_ev)
+                                    if changed:
+                                        variant_url = None
+                                        variant_fetched_at = 0.0
+                                        last_hls_ts = 0.0
+                                        last_beacon_ts = 0.0
+                                        last_session_ts = 0.0
+                                        last_progress_ts = time.time()
+                                    continue
+                                with self.lock:
+                                    if _is_active():
+                                        self.miner["activeChannel"] = live
+                                ch = live
                         except Exception:
                             pass
 
@@ -2817,7 +3059,7 @@ class RouterMinerDaemon:
                         break
 
                     # 3) Multi-chunk 160p30 HLS HEAD Heartbeat (every 20s)
-                    if phase == "watching" and ch and (now - last_hls_ts >= 20):
+                    if phase in ("watching", "probing") and ch and (now - last_hls_ts >= 20):
                         last_hls_ts = now
                         try:
                             if not variant_url or (now - variant_fetched_at >= 15 * 60):
@@ -2860,7 +3102,7 @@ class RouterMinerDaemon:
                         break
 
                     # 4) Minute-Watched GQL sendSpadeEvents + Beacon (every 59s)
-                    if phase == "watching" and ch and (now - last_beacon_ts >= 59):
+                    if phase in ("watching", "probing") and ch and (now - last_beacon_ts >= 59):
                         last_beacon_ts = now
                         stream_id = str(ch.get("streamId") or "")
                         broadcaster_id = str(ch.get("id") or "")
@@ -2899,7 +3141,7 @@ class RouterMinerDaemon:
                         break
 
                     # 5) Real-time dropCurrentSession progress poll (every 30s)
-                    if phase == "watching" and ch and (now - last_session_ts >= 30):
+                    if phase in ("watching", "probing") and ch and (now - last_session_ts >= 30):
                         last_session_ts = now
                         try:
                             auth_token = self._get_token()
@@ -2910,13 +3152,16 @@ class RouterMinerDaemon:
                                     s_min = sess["currentMinutesWatched"]
                                     trigger_sync = False
                                     logged_msg: Optional[str] = None
+                                    matched_any = False
                                     with self.lock:
                                         if _is_active():
+                                            active_drop_id = self.miner.get("currentDropId")
                                             for c in self.campaigns:
                                                 if c.get("status") != "ACTIVE":
                                                     continue
                                                 for d in c.get("drops", []):
                                                     if d.get("id") == s_drop_id:
+                                                        matched_any = True
                                                         prev_m = _safe_int(d.get("currentMinutesWatched"), 0)
                                                         if s_min > prev_m:
                                                             d["currentMinutesWatched"] = s_min
@@ -2925,13 +3170,17 @@ class RouterMinerDaemon:
                                                             last_progress_min = s_min
                                                             last_progress_key = f"{c['id']}:{d['id']}"
                                                             last_progress_ts = time.time()
-                                                            self.miner["statusText"] = (
-                                                                f"{ch['displayName']} 시청 중 · {d['name']} ({s_min}/{req_m}분)"
-                                                            )
+                                                            if d.get("id") == active_drop_id:
+                                                                self.miner["statusText"] = (
+                                                                    f"{ch['displayName']} 시청 중 · {d['name']} ({s_min}/{req_m}분)"
+                                                                )
                                                             logged_msg = f"실시간 진행도 상승: {d['name']} ({s_min}/{req_m}분)"
                                                             if req_m > 0 and prev_m < req_m <= s_min:
                                                                 trigger_sync = True
                                                         break
+                                            if not matched_any:
+                                                trigger_sync = True
+                                                logged_msg = "신규 드롭스 세션 감지 — 인벤토리 즉시 동기화"
                                     if logged_msg:
                                         self.add_log("success", logged_msg)
                                     if trigger_sync:
@@ -2958,10 +3207,14 @@ class RouterMinerDaemon:
 
     def update_settings(self, partial: Dict[str, Any]) -> Dict[str, Any]:
         with self.lock:
+            prev_games = {normalize_game_name(g) for g in get_watched_games(self.settings)}
             candidate = validate_settings(partial, self.settings)
             changed = candidate != self.settings
             if changed:
                 self.settings = candidate
+                new_games = {normalize_game_name(g) for g in get_watched_games(candidate)}
+                for added in new_games - prev_games:
+                    self._probe_cooldowns.pop(added, None)
             out = _clone_settings(self.settings)
         if changed:
             self._persist()

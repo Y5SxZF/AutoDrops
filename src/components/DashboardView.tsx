@@ -140,10 +140,18 @@ export function DashboardView({
             <div className="badge-row">
               <span
                 className={`badge ${
-                  miner.running ? 'badge-emerald' : 'badge-info'
+                  miner.phase === 'probing'
+                    ? 'badge-amber'
+                    : miner.running
+                      ? 'badge-emerald'
+                      : 'badge-info'
                 }`}
               >
-                {miner.running ? '자동 파밍 가동 중' : '대기 상태'}
+                {miner.phase === 'probing'
+                  ? '신규 드롭스 자동 탐색 중'
+                  : miner.running
+                    ? '자동 파밍 가동 중'
+                    : '대기 상태'}
               </span>
               <span className="badge badge-info">무영상 · 0B</span>
               {miner.watcher.active && (

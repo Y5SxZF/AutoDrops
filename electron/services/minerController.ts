@@ -16,9 +16,11 @@ import type {
 import {
   applyClaimedOverrides,
   getClaimableDrops,
+  getWatchedGames,
   isTarkovGame,
   isWatchdogChannelValid,
   mergeCampaignSources,
+  normalizeGameName,
   prunePriorityOrder,
   rankEligibleChannels,
   selectCampaignsNeedingDetails,
@@ -51,6 +53,8 @@ const TOKEN_REFRESH_MARGIN_SEC = 300;
 const CLAIM_BACKOFF_BASE_MS = 60_000;
 const CLAIM_BACKOFF_MAX_MS = 60 * 60_000;
 const MAX_CLAIM_RETRIES = 5;
+const PROBE_DURATION_MS = 180_000;
+const PROBE_COOLDOWN_MS = 1_200_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -94,6 +98,9 @@ export class MinerController {
   private gameEventDrops: GameEventDrop[] = [];
   private logs: ActivityLogEntry[] = [];
   private failedCooldowns = new Map<string, number>();
+  private probeCooldowns = new Map<string, number>();
+  private probeGame: string | null = null;
+  private probeStartedAt = 0;
   private claimBackoff = new Map<
     string,
     { attempts: number; retryAfter: number; permanent?: boolean }
@@ -383,25 +390,69 @@ export class MinerController {
 
   async refreshPublicTarkovPreview(): Promise<{ campaignsCount: number; streamsCount: number }> {
     try {
-      const preview = await this.client.fetchPublicTarkovPreview();
+      const watched = getWatchedGames(this.settings);
+      const scanGames = [...watched];
+      if (!scanGames.some((g) => isTarkovGame(g))) {
+        scanGames.unshift('Escape from Tarkov');
+      }
+      const mergedRaw: any[] = [];
+      const seenIds = new Set<string>();
+      let tarkovStreams: LiveChannel[] = [];
+      let totalStreams = 0;
+      let anyOk = false;
+      let lastErr: unknown = null;
+
+      for (const g of scanGames) {
+        try {
+          const limit = isTarkovGame(g) ? 20 : 10;
+          const preview = isTarkovGame(g)
+            ? await this.client.fetchPublicTarkovPreview(this.accessToken)
+            : await this.client.fetchGamePreview(g, this.accessToken, limit);
+          anyOk = true;
+          totalStreams += preview.streams.length;
+          if (isTarkovGame(g)) {
+            tarkovStreams = preview.streams;
+          }
+          const gNorm = normalizeGameName(g);
+          for (const c of preview.rawCampaigns) {
+            if (!c || typeof c !== 'object' || !c.id) continue;
+            const gObj = c.game;
+            if (!gObj || typeof gObj !== 'object') continue;
+            const cGnorm = normalizeGameName(gObj.name ?? gObj.displayName);
+            if (!cGnorm || cGnorm !== gNorm) continue;
+            const cid = String(c.id);
+            if (!seenIds.has(cid)) {
+              seenIds.add(cid);
+              mergedRaw.push(c);
+            }
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!anyOk) {
+        throw lastErr ?? new Error('관심 게임 공개 조회 실패');
+      }
+
       this.lastPublicPreviewAt = Date.now();
-      this.tarkovLiveChannels = preview.streams;
-      this.publicTarkovCampaignsRaw = preview.rawCampaigns;
+      this.tarkovLiveChannels = tarkovStreams;
+      this.publicTarkovCampaignsRaw = mergedRaw;
       this.rebuildCampaigns();
 
-      if (preview.rawCampaigns.length > 0 || preview.streams.length > 0) {
+      if (mergedRaw.length > 0 || totalStreams > 0) {
         this.addLog(
           'info',
-          `실시간 타르코프 공개 조회: 캠페인 항목 ${preview.rawCampaigns.length}개 / Drops 활성 채널 ${preview.streams.length}개`,
+          `실시간 관심 게임 공개 조회 (${scanGames.join(', ')}): 캠페인 ${mergedRaw.length}개 / Drops 방송 ${totalStreams}개`,
         );
       }
       this.scheduleEmit();
       return {
-        campaignsCount: preview.rawCampaigns.length,
-        streamsCount: preview.streams.length,
+        campaignsCount: mergedRaw.length,
+        streamsCount: totalStreams,
       };
     } catch (err) {
-      this.addLog('warn', `타르코프 공개 드롭스 조회 실패: ${String(err)}`);
+      this.addLog('warn', `관심 게임 공개 드롭스 조회 실패: ${String(err)}`);
       return { campaignsCount: 0, streamsCount: 0 };
     }
   }
@@ -585,6 +636,9 @@ export class MinerController {
     this.gameEventDrops = [];
     this.claimBackoff.clear();
     this.failedCooldowns.clear();
+    this.probeCooldowns.clear();
+    this.probeGame = null;
+    this.probeStartedAt = 0;
     this.persistAuth();
     this.rebuildCampaigns();
     this.addLog('info', 'Twitch 계정에서 로그아웃되었습니다.');
@@ -806,6 +860,8 @@ export class MinerController {
     this.miner.currentDropId = null;
     this.miner.nextSyncAt = null;
     this.miner.stalledCycles = 0;
+    this.probeGame = null;
+    this.probeStartedAt = 0;
     this.watcher.stop();
     this.addLog('info', '자동 드롭스 파밍을 중지했습니다.');
     this.scheduleEmit();
@@ -815,10 +871,13 @@ export class MinerController {
   private handleSessionProgress(session: DropSessionInfo, channel: LiveChannel): void {
     let triggerSync = false;
     let loggedMsg: string | null = null;
+    let matchedAny = false;
+    const activeDropId = this.miner.currentDropId;
     for (const c of this.campaigns) {
       if (c.status !== 'ACTIVE') continue;
       for (const d of c.drops) {
         if (d.id !== session.dropID) continue;
+        matchedAny = true;
         const prevM = d.currentMinutesWatched;
         if (session.currentMinutesWatched > prevM) {
           d.currentMinutesWatched = session.currentMinutesWatched;
@@ -827,7 +886,9 @@ export class MinerController {
           this.lastDropMinutes = session.currentMinutesWatched;
           this.lastDropProgressKey = `${c.id}:${d.id}`;
           this.lastDropProgressAt = Date.now();
-          this.miner.statusText = `${channel.displayName} 적립 중 · ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
+          if (d.id === activeDropId) {
+            this.miner.statusText = `${channel.displayName} 적립 중 · ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
+          }
           loggedMsg = `실시간 진행도 상승: ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
           if (reqM > 0 && prevM < reqM && reqM <= session.currentMinutesWatched) {
             triggerSync = true;
@@ -837,12 +898,23 @@ export class MinerController {
       }
     }
 
+    if (!matchedAny) {
+      triggerSync = true;
+      loggedMsg = '신규 드롭스 세션 감지 — 인벤토리 즉시 동기화';
+    }
+
     if (loggedMsg) {
       this.addLog('success', loggedMsg);
       this.scheduleEmit();
     }
     if (triggerSync && this.miner.running) {
-      void this.syncNow(true, true);
+      const token = this.runToken;
+      void this.syncNow(true, true).then(() => {
+        if (this.isRunActive(token)) {
+          return this.runMiningDecision(true, token);
+        }
+        return undefined;
+      });
     }
   }
 
@@ -907,7 +979,8 @@ export class MinerController {
     this.pruneFailedCooldowns();
     this.syncCycleCount += 1;
     const isFullSync =
-      this.miner.phase === 'waiting_for_campaign' || this.syncCycleCount % 5 === 0;
+      this.miner.phase === 'waiting_for_campaign' ||
+      (this.miner.phase !== 'probing' && this.syncCycleCount % 5 === 0);
     const syncRes = await this.syncNow(!isFullSync, false);
     if (!this.isRunActive(token)) return;
 
@@ -965,12 +1038,47 @@ export class MinerController {
 
   private async onWatchdogTick(): Promise<void> {
     const token = this.runToken;
-    if (!this.isRunActive(token) || this.miner.phase !== 'watching') return;
+    if (
+      !this.isRunActive(token) ||
+      (this.miner.phase !== 'watching' && this.miner.phase !== 'probing')
+    ) {
+      return;
+    }
     const active = this.watcher.getActiveChannel();
     if (!active) return;
 
     this.pruneFailedCooldowns();
     try {
+      if (this.miner.phase === 'probing') {
+        if (!this.probeGame || Date.now() - this.probeStartedAt >= PROBE_DURATION_MS) {
+          await this.runMiningDecision(false, token);
+          return;
+        }
+        const liveCheck = await this.client.fetchChannelLiveAndCampaigns(
+          active.login,
+          this.accessToken,
+        );
+        if (!this.isRunActive(token)) return;
+        const blocked = new Set(
+          this.settings.blockedChannels.map((c) => c.trim().toLowerCase()).filter(Boolean),
+        );
+        const live = liveCheck.channel;
+        const validProbe =
+          live !== null &&
+          !blocked.has(live.login.toLowerCase()) &&
+          normalizeGameName(live.gameName) === normalizeGameName(this.probeGame);
+        if (!validProbe) {
+          this.failedCooldowns.set(active.login, Date.now() + CHANNEL_OFFLINE_COOLDOWN_MS);
+          await this.runMiningDecision(false, token);
+          return;
+        }
+        if (active.fromDropsDirectory) {
+          live.fromDropsDirectory = true;
+        }
+        this.watcher.updateChannelMetadata(live);
+        return;
+      }
+
       const liveCheck = await this.client.fetchChannelLiveAndCampaigns(
         active.login,
         this.accessToken,
@@ -1203,25 +1311,123 @@ export class MinerController {
   ): Promise<void> {
     if (!this.isRunActive(token)) return;
     this.pruneFailedCooldowns();
+    const nowMs = Date.now();
+    const currentStatus = this.watcher.getStatus();
 
-    const target = selectNextTargetCampaign(this.campaigns, this.settings, Date.now());
+    const target = selectNextTargetCampaign(this.campaigns, this.settings, nowMs);
     if (!target) {
+      if (
+        keepCurrentIfValid &&
+        this.miner.phase === 'probing' &&
+        currentStatus.active &&
+        this.probeGame &&
+        nowMs - this.probeStartedAt < PROBE_DURATION_MS
+      ) {
+        return;
+      }
+
+      if (this.probeGame && nowMs - this.probeStartedAt >= PROBE_DURATION_MS) {
+        const finishedGame = this.probeGame;
+        this.probeCooldowns.set(normalizeGameName(finishedGame), nowMs + PROBE_COOLDOWN_MS);
+        this.probeGame = null;
+        this.probeStartedAt = 0;
+        this.addLog(
+          'info',
+          `[${finishedGame}] 신규 드롭스 미감지 — ${Math.round(PROBE_COOLDOWN_MS / 60_000)}분 후 재탐색`,
+        );
+      }
+
+      const blocked = new Set(
+        this.settings.blockedChannels.map((c) => c.trim().toLowerCase()).filter(Boolean),
+      );
+      const preferredOrder = this.settings.preferredChannels
+        .map((c) => c.trim().toLowerCase())
+        .filter(Boolean);
+      const prefIndex = new Map<string, number>();
+      preferredOrder.forEach((login, idx) => prefIndex.set(login, idx));
+
+      for (const gameName of getWatchedGames(this.settings)) {
+        if (!this.isRunActive(token)) return;
+        const gNorm = normalizeGameName(gameName);
+        if ((this.probeCooldowns.get(gNorm) ?? 0) > nowMs) continue;
+
+        let cands: LiveChannel[] = [];
+        try {
+          cands = await this.client.fetchGameDropsStreams(gameName, 10);
+        } catch {
+          continue;
+        }
+        const eligible = cands
+          .filter((ch) => {
+            const login = ch.login.toLowerCase();
+            return (
+              Boolean(login) &&
+              !blocked.has(login) &&
+              (this.failedCooldowns.get(login) ?? 0) <= nowMs
+            );
+          })
+          .sort((a, b) => {
+            const ap = prefIndex.has(a.login.toLowerCase())
+              ? prefIndex.get(a.login.toLowerCase())!
+              : Number.MAX_SAFE_INTEGER;
+            const bp = prefIndex.has(b.login.toLowerCase())
+              ? prefIndex.get(b.login.toLowerCase())!
+              : Number.MAX_SAFE_INTEGER;
+            if (ap !== bp) return ap - bp;
+            return b.viewersCount - a.viewersCount;
+          });
+
+        for (const cand of eligible.slice(0, 4)) {
+          if (!this.isRunActive(token)) return;
+          try {
+            const check = await this.client.fetchChannelLiveAndCampaigns(
+              cand.login,
+              this.accessToken,
+            );
+            const live = check.channel;
+            if (!live) continue;
+            if (cand.fromDropsDirectory) live.fromDropsDirectory = true;
+            const liveGnorm = normalizeGameName(live.gameName);
+            if (liveGnorm && liveGnorm !== gNorm) continue;
+
+            this.clearWaitingTimer();
+            this.probeGame = gameName;
+            this.probeStartedAt = Date.now();
+            this.miner.phase = 'probing';
+            this.miner.currentCampaignId = null;
+            this.miner.currentDropId = null;
+            this.miner.stalledCycles = 0;
+            this.miner.statusText = `[${gameName}] 신규 드롭스 자동 탐색 중 (${live.displayName})`;
+            this.addLog('info', `[${gameName}] 신규 드롭스 자동 탐색 시작: ${live.displayName}`);
+            this.watcher.watchChannel(live);
+            this.scheduleEmit();
+            return;
+          } catch {
+            continue;
+          }
+        }
+      }
+
+      this.probeGame = null;
+      this.probeStartedAt = 0;
       this.watcher.stop();
       this.miner.phase = 'waiting_for_campaign';
       this.miner.currentCampaignId = null;
       this.miner.currentDropId = null;
       this.miner.statusText =
-        '현재 진행 가능한 무료 시청 드롭스가 없습니다. 새 캠페인(타르코프 포함)을 5분마다 확인합니다.';
+        '진행 가능한 무료 시청 드롭스가 없습니다. 관심 게임을 주기적으로 탐색합니다.';
       this.scheduleEmit();
       this.armWaitingTimer(token);
       return;
     }
 
+    this.probeGame = null;
+    this.probeStartedAt = 0;
+
     const { campaign, drop } = target;
     const blockedSet = new Set(
       this.settings.blockedChannels.map((c) => c.trim().toLowerCase()).filter(Boolean),
     );
-    const currentStatus = this.watcher.getStatus();
     const currentLogin = currentStatus.channelLogin?.toLowerCase() ?? '';
     const isCurrentBlocked = Boolean(currentLogin) && blockedSet.has(currentLogin);
 
@@ -1340,6 +1546,7 @@ export class MinerController {
   }
 
   updateSettings(partial: Partial<AppSettings>): AppSettings {
+    const prevGames = new Set(getWatchedGames(this.settings).map((g) => normalizeGameName(g)));
     const clean = sanitizeSettingsPartial(partial);
     const prevInterval = this.settings.syncIntervalSec;
     const routingChanged =
@@ -1355,6 +1562,12 @@ export class MinerController {
       ...this.settings,
       ...clean,
     };
+    const nextGames = new Set(getWatchedGames(this.settings).map((g) => normalizeGameName(g)));
+    for (const added of nextGames) {
+      if (!prevGames.has(added)) {
+        this.probeCooldowns.delete(added);
+      }
+    }
     this.storage.saveSettings(this.settings);
 
     if (this.miner.running) {

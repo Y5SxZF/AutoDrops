@@ -123,6 +123,7 @@ export type MinerPhase =
   | 'idle'
   | 'syncing'
   | 'searching'
+  | 'probing'
   | 'watching'
   | 'claiming'
   | 'waiting_for_campaign'

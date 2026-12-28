@@ -145,6 +145,7 @@ enum class MinerPhase {
     IDLE,
     SYNCING,
     SEARCHING,
+    PROBING,
     WATCHING,
     CLAIMING,
     WAITING_FOR_CAMPAIGN,

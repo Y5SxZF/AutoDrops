@@ -30,6 +30,23 @@ object DropLogic {
         return n == "escape from tarkov" || n.startsWith("escape from tarkov:")
     }
 
+    fun getWatchedGames(settings: AppSettings): List<String> {
+        val games = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+        fun add(name: String?) {
+            val cleaned = name?.trim().orEmpty()
+            val norm = normalizeGameName(cleaned)
+            if (cleaned.isNotEmpty() && seen.add(norm)) {
+                games.add(cleaned)
+            }
+        }
+        if (settings.tarkovWatchlistAutoStart) {
+            add("Escape from Tarkov")
+        }
+        settings.enabledGameNames.forEach { add(it) }
+        return games
+    }
+
     fun parseIsoEpochMs(value: String?): Long? {
         if (value.isNullOrBlank()) return null
         return try {

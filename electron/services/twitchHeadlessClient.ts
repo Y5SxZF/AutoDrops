@@ -9,6 +9,7 @@ import type {
   TwitchUser,
 } from '../../shared/types';
 import {
+  normalizeGameName,
   parseHlsAllSegments,
   parseHlsLowestVariant,
 } from './dropLogic';
@@ -253,6 +254,7 @@ export const CHANNEL_LIVE_AND_DROPS_QUERY = `query ChannelLiveAndDrops($login: S
       accountLinkURL
       game { id name displayName boxArtURL(width: 144, height: 192) }
       allow { isEnabled channels { id name displayName } }
+      self { isAccountConnected }
       timeBasedDrops {
         id
         name
@@ -701,21 +703,42 @@ export class TwitchHeadlessClient {
     return { channel, campaigns: rawCamps };
   }
 
-  async fetchPublicTarkovPreview(): Promise<{
-    rawCampaigns: any[];
-    streams: LiveChannel[];
-  }> {
-    const streams = await this.fetchGameDropsStreams('Escape from Tarkov', 20);
+  async fetchGamePreview(
+    gameName: string,
+    token?: string | null,
+    limit = 20,
+  ): Promise<{ rawCampaigns: any[]; streams: LiveChannel[] }> {
+    const streams = await this.fetchGameDropsStreams(gameName, limit);
+    const targetNorm = normalizeGameName(gameName);
     const rawCampaigns: any[] = [];
+    const seenIds = new Set<string>();
     const results = await Promise.allSettled(
-      streams.slice(0, 3).map((s) => this.fetchChannelLiveAndCampaigns(s.login)),
+      streams.slice(0, 3).map((s) => this.fetchChannelLiveAndCampaigns(s.login, token)),
     );
     for (const res of results) {
-      if (res.status === 'fulfilled') {
-        rawCampaigns.push(...res.value.campaigns);
+      if (res.status !== 'fulfilled') continue;
+      for (const c of res.value.campaigns) {
+        if (!c || typeof c !== 'object' || !c.id) continue;
+        const cid = String(c.id);
+        if (seenIds.has(cid)) continue;
+        const gObj = c.game;
+        if (!gObj || typeof gObj !== 'object') continue;
+        const cGnorm = normalizeGameName(gObj.name ?? gObj.displayName);
+        if (!cGnorm || cGnorm !== targetNorm) continue;
+        seenIds.add(cid);
+        rawCampaigns.push(c);
       }
     }
     return { rawCampaigns, streams };
+  }
+
+  async fetchPublicTarkovPreview(
+    token?: string | null,
+  ): Promise<{
+    rawCampaigns: any[];
+    streams: LiveChannel[];
+  }> {
+    return this.fetchGamePreview('Escape from Tarkov', token, 20);
   }
 
   async fetchAccountFull(token: string): Promise<AccountRawData> {

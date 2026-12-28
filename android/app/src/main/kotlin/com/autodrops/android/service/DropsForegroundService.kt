@@ -81,7 +81,7 @@ class DropsForegroundService : Service() {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.notify(NOTIF_ID, buildStatusNotification(snap))
 
-                if (snap.miner.running && snap.miner.phase == MinerPhase.WATCHING) {
+                if (snap.miner.running && (snap.miner.phase == MinerPhase.WATCHING || snap.miner.phase == MinerPhase.PROBING)) {
                     ensureWakeLockHeld()
                 } else {
                     releaseWakeLock()
@@ -136,6 +136,7 @@ class DropsForegroundService : Service() {
         val activeDrop = activeCamp?.drops?.firstOrNull { it.id == snap.miner.currentDropId }
         val title = when (snap.miner.phase) {
             MinerPhase.WATCHING -> "AutoDrops · ${snap.miner.activeChannel?.displayName ?: "적립 중"}"
+            MinerPhase.PROBING -> "AutoDrops · 신규 드롭스 탐색 중"
             MinerPhase.CLAIMING -> "AutoDrops · 보상 자동 수령 중"
             MinerPhase.WAITING_FOR_CAMPAIGN -> "AutoDrops · 새 캠페인 대기 중"
             else -> "AutoDrops · 동기화/탐색 중"

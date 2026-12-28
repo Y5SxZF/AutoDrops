@@ -173,4 +173,85 @@ class TwitchHeadlessClientTest {
         assertEquals("free-1", sess!!.dropID)
         assertEquals(198, sess.currentMinutesWatched)
     }
+
+    @Test
+    fun filtersNullGameBadgeAndMismatchedGamesInFetchGamePreviewWithAuth() {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "data": {
+                    "game": {
+                      "id": "66366",
+                      "name": "War Thunder",
+                      "displayName": "War Thunder",
+                      "streams": {
+                        "edges": [
+                          {
+                            "node": {
+                              "id": "s1",
+                              "title": "WT Drops",
+                              "viewersCount": 100,
+                              "broadcaster": { "id": "b1", "login": "wt_ch", "displayName": "WT_CH" },
+                              "freeformTags": [{ "name": "DropsEnabled" }]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "data": {
+                    "user": {
+                      "id": "b1",
+                      "login": "wt_ch",
+                      "displayName": "WT_CH",
+                      "stream": {
+                        "id": "s1",
+                        "title": "WT Drops",
+                        "viewersCount": 100,
+                        "game": { "id": "66366", "name": "War Thunder", "displayName": "War Thunder" },
+                        "freeformTags": [{ "name": "DropsEnabled" }]
+                      }
+                    },
+                    "channel": {
+                      "id": "b1",
+                      "name": "wt_ch",
+                      "viewerDropCampaigns": [
+                        { "id": "badge-only", "name": "AztecEagles1", "game": null },
+                        {
+                          "id": "real-wt",
+                          "name": "WT Event",
+                          "self": { "isAccountConnected": true },
+                          "game": { "id": "66366", "name": "War Thunder", "displayName": "War Thunder" }
+                        },
+                        {
+                          "id": "other-game",
+                          "name": "Rust Event",
+                          "game": { "id": "263490", "name": "Rust", "displayName": "Rust" }
+                        }
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val (camps, streams) = client.fetchGamePreview("War Thunder", token = "tok-xyz", limit = 10)
+        assertEquals(1, streams.size)
+        assertEquals(listOf("real-wt"), camps.map { it["id"].toString().trim('"') })
+
+        server.takeRequest() // GameDropsStreams
+        val chReq = server.takeRequest()
+        assertEquals("OAuth tok-xyz", chReq.getHeader("Authorization"))
+        assertTrue(chReq.body.readUtf8().contains("isAccountConnected"))
+    }
 }

@@ -16,6 +16,7 @@ from unittest.mock import patch
 from autodrops_router import (
     DEFAULT_SETTINGS,
     MAX_HTTP_BYTES,
+    PROBE_DURATION_SEC,
     AutoDropsHTTPServer,
     RouterMinerDaemon,
     RouterStorage,
@@ -23,6 +24,7 @@ from autodrops_router import (
     TwitchHeadlessClient,
     get_claimable_drops,
     get_next_farmable_drop,
+    get_watched_games,
     is_tarkov_game,
     is_watchdog_channel_valid,
     main as router_main,
@@ -928,6 +930,209 @@ chunks/seg-2.ts
         self.assertIn("opkg", deploy_txt)
         self.assertIn("apk", deploy_txt)
         self.assertIn("ca-bundle", deploy_txt)
+
+    def test_get_watched_games_and_fetch_game_preview_filters_null_game(self):
+        games = get_watched_games(
+            {
+                "tarkovWatchlistAutoStart": True,
+                "enabledGameNames": ["War Thunder", "escape from tarkov", "  war thunder  ", ""],
+            }
+        )
+        self.assertEqual(games, ["Escape from Tarkov", "War Thunder"])
+
+        client = TwitchHeadlessClient()
+        seen_tokens = []
+
+        def fake_streams(game_name, limit=25):
+            return [{"login": "wt_streamer", "id": "10", "viewersCount": 50, "fromDropsDirectory": True}]
+
+        def fake_ch(login, token=None):
+            seen_tokens.append((login, token))
+            return (
+                {"id": "10", "login": login, "gameName": "War Thunder", "viewersCount": 50},
+                [
+                    {"id": "badge-only", "name": "AztecEagles1", "game": None},
+                    {
+                        "id": "real-wt",
+                        "name": "WT Drops",
+                        "game": {"id": "66366", "name": "War Thunder", "displayName": "War Thunder"},
+                    },
+                    {
+                        "id": "other-game",
+                        "name": "Other Drops",
+                        "game": {"id": "999", "name": "Rust", "displayName": "Rust"},
+                    },
+                ],
+            )
+
+        with patch.object(client, "fetch_game_drops_streams", side_effect=fake_streams), patch.object(
+            client, "fetch_channel_live_and_campaigns", side_effect=fake_ch
+        ):
+            camps, streams = client.fetch_game_preview("War Thunder", token="tok-abc", limit=10)
+        self.assertEqual(len(streams), 1)
+        self.assertEqual([c["id"] for c in camps], ["real-wt"])
+        self.assertEqual(seen_tokens, [("wt_streamer", "tok-abc")])
+
+    def test_discovery_probe_lifecycle_and_session_status_text_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = RouterMinerDaemon(tmp, skip_boot_network=True)
+            daemon.access_token = "tok"
+            daemon.user = {"id": "1", "login": "tester", "displayName": "tester"}
+            daemon.settings["enabledGameNames"] = ["Escape from Tarkov", "War Thunder"]
+
+            fake_wt = {
+                "id": "20",
+                "streamId": "200",
+                "login": "wt_live",
+                "displayName": "WTLive",
+                "title": "WT Drops",
+                "viewersCount": 123,
+                "gameId": "66366",
+                "gameName": "War Thunder",
+                "dropsEnabled": True,
+                "fromDropsDirectory": True,
+            }
+
+            with patch.object(
+                daemon.client,
+                "fetch_game_drops_streams",
+                side_effect=lambda g, limit=25: [dict(fake_wt)] if g == "War Thunder" else [],
+            ), patch.object(
+                daemon.client,
+                "fetch_channel_live_and_campaigns",
+                return_value=(dict(fake_wt), []),
+            ):
+                ok, changed = daemon._pick_channel_for_target(keep_current=False)
+                self.assertTrue(ok)
+                self.assertTrue(changed)
+                self.assertEqual(daemon.miner["phase"], "probing")
+                self.assertEqual(daemon._probe_game, "War Thunder")
+                self.assertEqual(daemon.miner["activeChannel"]["login"], "wt_live")
+
+                # Still inside probe window -> keep probing
+                ok2, changed2 = daemon._pick_channel_for_target(keep_current=True)
+                self.assertTrue(ok2)
+                self.assertFalse(changed2)
+
+                # Simulate probe timeout -> enters cooldown and falls back to waiting
+                daemon._probe_started_at = time.time() - PROBE_DURATION_SEC - 5
+                ok3, changed3 = daemon._pick_channel_for_target(keep_current=True)
+                self.assertFalse(ok3)
+                self.assertTrue(changed3)
+                self.assertEqual(daemon.miner["phase"], "waiting_for_campaign")
+                self.assertIn("war thunder", daemon._probe_cooldowns)
+
+                # When a new campaign appears, switch cleanly back to watching
+                daemon.campaigns = merge_campaigns(
+                    [],
+                    [
+                        {
+                            "id": "wt-new",
+                            "name": "WT Event",
+                            "status": "ACTIVE",
+                            "startAt": "2026-01-01T00:00:00Z",
+                            "endAt": "2030-01-01T00:00:00Z",
+                            "game": {"id": "66366", "name": "War Thunder", "displayName": "War Thunder"},
+                            "timeBasedDrops": [
+                                {"id": "wt-d1", "name": "WT Drop 1", "requiredMinutesWatched": 60, "requiredSubs": 0}
+                            ],
+                        }
+                    ],
+                )
+                ok4, changed4 = daemon._pick_channel_for_target(keep_current=False)
+                self.assertTrue(ok4)
+                self.assertTrue(changed4)
+                self.assertEqual(daemon.miner["phase"], "watching")
+                self.assertIsNone(daemon._probe_game)
+
+            # Verify update_settings clears cooldown for newly added game
+            daemon._probe_cooldowns["rust"] = time.time() + 999
+            daemon.update_settings({"enabledGameNames": ["Escape from Tarkov", "War Thunder", "Rust"]})
+            self.assertNotIn("rust", daemon._probe_cooldowns)
+
+            # Verify mining loop session handler: sibling drop doesn't clobber active statusText,
+            # and unknown dropID triggers immediate sync.
+            daemon.campaigns = merge_campaigns(
+                [],
+                [
+                    {
+                        "id": "eft-day1",
+                        "name": "Day 1",
+                        "status": "ACTIVE",
+                        "startAt": "2026-01-01T00:00:00Z",
+                        "endAt": "2030-01-01T00:00:00Z",
+                        "game": {"id": "491931", "name": "Escape from Tarkov", "displayName": "Escape from Tarkov"},
+                        "timeBasedDrops": [
+                            {
+                                "id": "drop-5",
+                                "name": "Drop 5",
+                                "requiredMinutesWatched": 300,
+                                "requiredSubs": 0,
+                                "self": {"currentMinutesWatched": 295, "isClaimed": False, "hasPreconditionsMet": True},
+                            },
+                            {
+                                "id": "quest-drop",
+                                "name": "Quest Drops",
+                                "requiredMinutesWatched": 15,
+                                "requiredSubs": 0,
+                                "self": {"currentMinutesWatched": 295, "isClaimed": False, "hasPreconditionsMet": True},
+                            },
+                        ],
+                    }
+                ],
+            )
+            stop_ev = threading.Event()
+            daemon._mining_stop = stop_ev
+            daemon.miner["running"] = True
+            daemon.miner["phase"] = "watching"
+            daemon.miner["currentCampaignId"] = "eft-day1"
+            daemon.miner["currentDropId"] = "drop-5"
+            daemon.miner["activeChannel"] = dict(fake_wt, gameId="491931", gameName="Escape from Tarkov")
+            daemon.miner["statusText"] = "WTLive 시청 중 · Drop 5 (295/300분)"
+
+            call_idx = {"n": 0}
+            fake_clock = {"t": 1000.0}
+            orig_stop_wait = stop_ev.wait
+
+            def fast_wait(timeout=None):
+                fake_clock["t"] += 35.0
+                return orig_stop_wait(0.01)
+
+            def fake_session(tok, cid):
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    return {"dropID": "quest-drop", "currentMinutesWatched": 296, "channelID": cid}
+                return {"dropID": "unknown-day2-drop", "currentMinutesWatched": 1, "channelID": cid}
+
+            orig_add_log = daemon.add_log
+
+            def spy_add_log(level, msg):
+                orig_add_log(level, msg)
+                if "신규 드롭스 세션 감지" in msg:
+                    stop_ev.set()
+
+            with patch.object(daemon, "add_log", side_effect=spy_add_log), patch.object(
+                daemon.client, "fetch_current_drop_session", side_effect=fake_session
+            ), patch.object(
+                daemon, "sync_now", return_value={"ok": True}
+            ), patch.object(daemon, "_claim_ready_drops"), patch.object(
+                daemon, "_pick_channel_for_target", return_value=(True, False)
+            ), patch.object(
+                daemon.client, "fetch_hls_variant_url", return_value=None
+            ), patch.object(
+                daemon.client, "send_minute_watched_beacon", return_value=(True, 204, "gql:204+beacon:204")
+            ), patch.object(
+                daemon.client, "fetch_channel_live_and_campaigns", return_value=(dict(fake_wt, gameId="491931", gameName="Escape from Tarkov"), [])
+            ), patch.object(
+                stop_ev, "wait", side_effect=fast_wait
+            ), patch("autodrops_router.time.time", side_effect=lambda: fake_clock["t"]):
+                t = threading.Thread(target=daemon._mining_loop, args=(stop_ev,), daemon=True)
+                t.start()
+                t.join(timeout=8.0)
+
+            self.assertEqual(daemon.miner["statusText"], "WTLive 시청 중 · Drop 5 (295/300분)")
+            self.assertTrue(any("신규 드롭스 세션 감지" in l["message"] for l in daemon.logs))
+            daemon.shutdown()
 
 
 if __name__ == "__main__":

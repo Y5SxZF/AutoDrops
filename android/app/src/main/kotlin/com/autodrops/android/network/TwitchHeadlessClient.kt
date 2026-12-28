@@ -360,16 +360,33 @@ class TwitchHeadlessClient(
         return ChannelCheckResult(live, campObjects)
     }
 
-    fun fetchPublicTarkovPreview(): Pair<List<JsonObject>, List<LiveChannel>> {
-        val streams = fetchGameDropsStreams("Escape from Tarkov", 20)
+    fun fetchGamePreview(
+        gameName: String,
+        token: String? = null,
+        limit: Int = 20,
+    ): Pair<List<JsonObject>, List<LiveChannel>> {
+        val streams = fetchGameDropsStreams(gameName, limit)
+        val targetNorm = DropLogic.normalizeGameName(gameName)
         val camps = mutableListOf<JsonObject>()
+        val seenIds = mutableSetOf<String>()
         streams.take(3).forEach { ch ->
             runCatching {
-                camps.addAll(fetchChannelLiveAndCampaigns(ch.login).campaigns)
+                fetchChannelLiveAndCampaigns(ch.login, token = token).campaigns.forEach { c ->
+                    val cid = c.str("id") ?: return@forEach
+                    if (cid in seenIds) return@forEach
+                    val gObj = c.obj("game") ?: return@forEach
+                    val cGnorm = DropLogic.normalizeGameName(gObj.str("name") ?: gObj.str("displayName"))
+                    if (cGnorm.isEmpty() || cGnorm != targetNorm) return@forEach
+                    seenIds.add(cid)
+                    camps.add(c)
+                }
             }
         }
         return camps to streams
     }
+
+    fun fetchPublicTarkovPreview(token: String? = null): Pair<List<JsonObject>, List<LiveChannel>> =
+        fetchGamePreview("Escape from Tarkov", token = token, limit = 20)
 
     fun fetchAccountFull(token: String): AccountRawBundle {
         val res = gql(ACCOUNT_FULL_QUERY, token = token)
@@ -870,6 +887,7 @@ class TwitchHeadlessClient(
       id name status startAt endAt detailsURL accountLinkURL
       game { id name displayName boxArtURL(width: 144, height: 192) }
       allow { isEnabled channels { id name displayName } }
+      self { isAccountConnected }
       timeBasedDrops {
         id name startAt endAt requiredMinutesWatched requiredSubs
         preconditionDrops { id }

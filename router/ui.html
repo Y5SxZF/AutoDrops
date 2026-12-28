@@ -675,8 +675,8 @@ function renderDashboard() {
         <div class="grow">
           <div class="hb-row">
             <span class="badge ${miner.running ? 'b-em' : ''}">
-              <span class="dot ${miner.running ? (miner.phase === 'waiting_for_campaign' ? 'am' : 'on') : ''}"></span>
-              ${miner.running ? '24시간 파밍 가동 중' : '대기 중'}
+              <span class="dot ${miner.running ? ((miner.phase === 'waiting_for_campaign' || miner.phase === 'probing') ? 'am' : 'on') : ''}"></span>
+              ${miner.running ? (miner.phase === 'probing' ? '신규 드롭스 탐색 중' : '24시간 파밍 가동 중') : '대기 중'}
             </span>
             ${miner.hlsStatus ? `<span class="badge mono">HLS HEAD ${esc(miner.hlsStatus)} (${fmtTime(miner.hlsHeartbeatAt)})</span>` : ''}
             ${miner.beaconStatus ? `<span class="badge mono">Beacon ${esc(miner.beaconStatus)} (${fmtTime(miner.beaconHeartbeatAt)})</span>` : ''}
@@ -754,7 +754,7 @@ function renderCampaigns() {
           <div class="trunc" style="font-size:15px;font-weight:700;" title="${esc(c.name)}">${esc(c.name)}</div>
           <div class="hb-row" style="margin-top:4px;">
             <span class="badge ${c.status === 'ACTIVE' ? 'b-em' : ''}">${c.status === 'ACTIVE' ? '진행 중' : esc(c.status)}</span>
-            ${STATE.isLoggedIn && !c.isPublicPreview ? (c.isAccountConnected ? '<span class="badge b-em">연동됨</span>' : '<span class="badge b-dg">미연동</span>') : ''}
+            ${STATE.isLoggedIn && c.isAccountConnected ? '<span class="badge b-em">연동됨</span>' : (STATE.isLoggedIn && !c.isPublicPreview ? '<span class="badge b-dg">미연동</span>' : '')}
           </div>
         </div>
       </div>

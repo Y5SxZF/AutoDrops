@@ -124,10 +124,26 @@ fun DashboardScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         PillBadge(
-                            if (miner.running) "가동 중" else "대기 상태",
-                            if (miner.running) EmeraldSoft else InfoSoft,
-                            if (miner.running) EmeraldBorder else Color(0x5C38BDF8),
-                            if (miner.running) EmeraldBright else InfoBlue,
+                            when {
+                                miner.phase == MinerPhase.PROBING -> "자동 탐색 중"
+                                miner.running -> "가동 중"
+                                else -> "대기 상태"
+                            },
+                            when {
+                                miner.phase == MinerPhase.PROBING -> AmberSoft
+                                miner.running -> EmeraldSoft
+                                else -> InfoSoft
+                            },
+                            when {
+                                miner.phase == MinerPhase.PROBING -> AmberBorder
+                                miner.running -> EmeraldBorder
+                                else -> Color(0x5C38BDF8)
+                            },
+                            when {
+                                miner.phase == MinerPhase.PROBING -> AmberBright
+                                miner.running -> EmeraldBright
+                                else -> InfoBlue
+                            },
                         )
                         PillBadge("무영상 · 0B", InfoSoft, Color(0x5C38BDF8), InfoBlue)
                         if (miner.activeChannel != null) {

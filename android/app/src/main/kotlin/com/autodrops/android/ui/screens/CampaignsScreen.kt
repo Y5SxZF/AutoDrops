@@ -143,7 +143,7 @@ fun CampaignsScreen(
                                         if (camp.status == "ACTIVE") EmeraldBorder else Color(0x5C38BDF8),
                                         if (camp.status == "ACTIVE") EmeraldBright else InfoBlue,
                                     )
-                                    if (snap.isLoggedIn && !camp.isPublicPreview) {
+                                    if (snap.isLoggedIn && (camp.isAccountConnected || !camp.isPublicPreview)) {
                                         PillBadge(
                                             if (camp.isAccountConnected) "연동" else "미연동",
                                             if (camp.isAccountConnected) EmeraldSoft else DangerSoft,

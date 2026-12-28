@@ -148,7 +148,7 @@ export function CampaignsView({
                             ? '예정됨'
                             : camp.status}
                       </span>
-                      {snapshot.isLoggedIn && !camp.isPublicPreview && (
+                      {snapshot.isLoggedIn && (camp.isAccountConnected || !camp.isPublicPreview) && (
                         <span
                           className={`badge ${
                             camp.isAccountConnected

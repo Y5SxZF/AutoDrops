@@ -130,4 +130,15 @@ class DropLogicTest {
             DropLogic.parseHlsLastSegment(relMedia, "https://cdn.hls.ttvnw.net/live/index.m3u8"),
         )
     }
+
+    @Test
+    fun deduplicatesWatchedGamesWithTarkovFirst() {
+        val games = DropLogic.getWatchedGames(
+            AppSettings(
+                tarkovWatchlistAutoStart = true,
+                enabledGameNames = listOf("War Thunder", "escape from tarkov", "  war thunder  ", ""),
+            ),
+        )
+        assertEquals(listOf("Escape from Tarkov", "War Thunder"), games)
+    }
 }

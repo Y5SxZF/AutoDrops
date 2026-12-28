@@ -76,7 +76,10 @@ class DropsEngine(
     private val claimedDropIds = ConcurrentHashMap.newKeySet<String>()
     private val claimedInstanceIds = ConcurrentHashMap.newKeySet<String>()
     private val cooldowns = ConcurrentHashMap<String, Long>()
+    private val probeCooldowns = ConcurrentHashMap<String, Long>()
     private val claimFailures = ConcurrentHashMap<String, ClaimFailure>()
+    private var probeGame: String? = null
+    private var probeStartedAtMs: Long = 0L
 
     private var miner = MinerState()
     private var deviceAuth = DeviceAuthState()
@@ -313,16 +316,58 @@ class DropsEngine(
 
     fun refreshPublicTarkovPreview() {
         runCatching {
-            val (rawCamps, streams) = client.fetchPublicTarkovPreview()
+            val (watched, authTok) = synchronized(stateLock) {
+                DropLogic.getWatchedGames(settings) to accessToken
+            }
+            val scanGames = watched.toMutableList()
+            if (scanGames.none { DropLogic.isTarkovGame(it) }) {
+                scanGames.add(0, "Escape from Tarkov")
+            }
+            val mergedRaw = mutableListOf<JsonObject>()
+            val seenIds = mutableSetOf<String>()
+            var tarkovStreams: List<LiveChannel> = emptyList()
+            var totalStreams = 0
+            var anyOk = false
+            var lastErr: Throwable? = null
+
+            for (g in scanGames) {
+                runCatching {
+                    val pair = if (DropLogic.isTarkovGame(g)) {
+                        client.fetchPublicTarkovPreview(token = authTok)
+                    } else {
+                        client.fetchGamePreview(g, token = authTok, limit = 10)
+                    }
+                    anyOk = true
+                    totalStreams += pair.second.size
+                    if (DropLogic.isTarkovGame(g)) {
+                        tarkovStreams = pair.second
+                    }
+                    val gNorm = DropLogic.normalizeGameName(g)
+                    pair.first.forEach { c ->
+                        val cid = c["id"]?.toString()?.trim('"') ?: return@forEach
+                        val gObj = c["game"] as? JsonObject ?: return@forEach
+                        val gName = (gObj["name"] ?: gObj["displayName"])?.toString()?.trim('"')
+                        val cGnorm = DropLogic.normalizeGameName(gName)
+                        if (cGnorm.isNotEmpty() && cGnorm == gNorm && seenIds.add(cid)) {
+                            mergedRaw.add(c)
+                        }
+                    }
+                }.onFailure { lastErr = it }
+            }
+
+            if (!anyOk) {
+                throw lastErr ?: RuntimeException("관심 게임 공개 조회 실패")
+            }
+
             synchronized(stateLock) {
-                publicRaw = rawCamps
-                tarkovLiveChannels = streams
+                publicRaw = mergedRaw
+                tarkovLiveChannels = tarkovStreams
                 rebuildCampaignsLocked()
             }
             emitSnapshot()
-            addLog("info", "타르코프 공개 조회: 캠페인 항목 ${rawCamps.size}개 / Drops 방송 ${streams.size}개")
+            addLog("info", "관심 게임 공개 조회 (${scanGames.joinToString(", ")}): 캠페인 ${mergedRaw.size}개 / Drops 방송 ${totalStreams}개")
         }.onFailure { e ->
-            addLog("warn", "타르코프 공개 조회 실패: ${e.message}")
+            addLog("warn", "관심 게임 공개 조회 실패: ${e.message}")
         }
     }
 
@@ -455,6 +500,9 @@ class DropsEngine(
             gameEventDrops = emptyList()
             claimFailures.clear()
             cooldowns.clear()
+            probeCooldowns.clear()
+            probeGame = null
+            probeStartedAtMs = 0L
             rebuildCampaignsLocked()
         }
         persistState()
@@ -585,6 +633,8 @@ class DropsEngine(
         miningJob?.cancel()
         miningJob = null
         synchronized(stateLock) {
+            probeGame = null
+            probeStartedAtMs = 0L
             miner = MinerState(
                 running = false,
                 phase = MinerPhase.IDLE,
@@ -748,15 +798,99 @@ class DropsEngine(
     }
 
     private fun pickChannelForTarget(keepCurrent: Boolean, runId: Int): Boolean {
-        val (target, activeCh, curCampId, settingsSnap, cdSnap, authTok) = synchronized(stateLock) {
+        val nowMs = System.currentTimeMillis()
+        val (target, activeCh, curPhase, curCampId, pGame, pStartedAt, settingsSnap, cdSnap, authTok) = synchronized(stateLock) {
             if (miningRunId.get() != runId) return false
-            val t = DropLogic.selectNextTargetCampaign(campaigns, settings, System.currentTimeMillis())
-            PickContext(t, miner.activeChannel, miner.currentCampaignId, settings, cooldowns.toMap(), accessToken)
+            val t = DropLogic.selectNextTargetCampaign(campaigns, settings, nowMs)
+            PickContext(
+                target = t,
+                activeCh = miner.activeChannel,
+                curPhase = miner.phase,
+                curCampId = miner.currentCampaignId,
+                probeGame = probeGame,
+                probeStartedAtMs = probeStartedAtMs,
+                settingsSnap = settings,
+                cdSnap = cooldowns.toMap(),
+                authTok = accessToken,
+            )
         }
 
         if (target == null) {
+            if (keepCurrent &&
+                curPhase == MinerPhase.PROBING &&
+                activeCh != null &&
+                pGame != null &&
+                (nowMs - pStartedAt) < PROBE_DURATION_MS
+            ) {
+                return false
+            }
+
+            if (pGame != null && (nowMs - pStartedAt) >= PROBE_DURATION_MS) {
+                probeCooldowns[DropLogic.normalizeGameName(pGame)] = nowMs + PROBE_COOLDOWN_MS
+                synchronized(stateLock) {
+                    probeGame = null
+                    probeStartedAtMs = 0L
+                }
+                addLog("info", "[$pGame] 신규 드롭스 미감지 — ${PROBE_COOLDOWN_MS / 60_000L}분 후 재탐색")
+            }
+
+            val blocked = settingsSnap.blockedChannels.map { it.lowercase() }.toSet()
+            val prefIndex = settingsSnap.preferredChannels
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .withIndex()
+                .associate { (i, login) -> login to i }
+
+            for (g in DropLogic.getWatchedGames(settingsSnap)) {
+                if (miningRunId.get() != runId) return false
+                val gNorm = DropLogic.normalizeGameName(g)
+                if ((probeCooldowns[gNorm] ?: 0L) > nowMs) continue
+
+                val cands = runCatching { client.fetchGameDropsStreams(g, 10) }.getOrNull().orEmpty()
+                val eligible = cands.filter { ch ->
+                    val login = ch.login.lowercase()
+                    login.isNotEmpty() && login !in blocked && (cdSnap[login] ?: 0L) <= nowMs
+                }.sortedWith(
+                    compareBy<LiveChannel>(
+                        { prefIndex[it.login.lowercase()] ?: Int.MAX_VALUE },
+                        { -it.viewersCount },
+                    ),
+                )
+
+                for (cand in eligible.take(4)) {
+                    if (miningRunId.get() != runId) return false
+                    val check = runCatching { client.fetchChannelLiveAndCampaigns(cand.login, authTok) }.getOrNull()
+                        ?: continue
+                    val live = check.channel ?: continue
+                    val effective = if (cand.fromDropsDirectory) live.copy(fromDropsDirectory = true) else live
+                    val liveGnorm = DropLogic.normalizeGameName(effective.gameName)
+                    if (liveGnorm.isNotEmpty() && liveGnorm != gNorm) continue
+
+                    synchronized(stateLock) {
+                        if (miningRunId.get() != runId) return false
+                        probeGame = g
+                        probeStartedAtMs = System.currentTimeMillis()
+                        miner = miner.copy(
+                            phase = MinerPhase.PROBING,
+                            currentCampaignId = null,
+                            currentDropId = null,
+                            activeChannel = effective,
+                            hlsStatus = null,
+                            beaconStatus = null,
+                            stalledCycles = 0,
+                            statusText = "[$g] 신규 드롭스 자동 탐색 중 (${effective.displayName})",
+                        )
+                    }
+                    addLog("info", "[$g] 신규 드롭스 자동 탐색 시작: ${effective.displayName}")
+                    emitSnapshot()
+                    return true
+                }
+            }
+
             synchronized(stateLock) {
                 if (miningRunId.get() != runId) return false
+                probeGame = null
+                probeStartedAtMs = 0L
                 miner = miner.copy(
                     phase = MinerPhase.WAITING_FOR_CAMPAIGN,
                     currentCampaignId = null,
@@ -764,7 +898,7 @@ class DropsEngine(
                     activeChannel = null,
                     hlsStatus = null,
                     beaconStatus = null,
-                    statusText = "진행 가능한 무료 시청 드롭스 없음 — 5분마다 확인 중",
+                    statusText = "진행 가능한 무료 시청 드롭스 없음 — 관심 게임 주기 탐색 중",
                 )
             }
             emitSnapshot()
@@ -772,8 +906,17 @@ class DropsEngine(
         }
 
         val (camp, drop) = target
+        synchronized(stateLock) {
+            probeGame = null
+            probeStartedAtMs = 0L
+        }
         val blocked = settingsSnap.blockedChannels.map { it.lowercase() }.toSet()
-        if (keepCurrent && activeCh != null && curCampId == camp.id && activeCh.login.lowercase() !in blocked) {
+        if (keepCurrent &&
+            curPhase == MinerPhase.WATCHING &&
+            activeCh != null &&
+            curCampId == camp.id &&
+            activeCh.login.lowercase() !in blocked
+        ) {
             synchronized(stateLock) {
                 if (miningRunId.get() != runId) return false
                 miner = miner.copy(
@@ -871,7 +1014,10 @@ class DropsEngine(
     private data class PickContext(
         val target: Pair<DropCampaign, com.autodrops.android.model.TimeBasedDrop>?,
         val activeCh: LiveChannel?,
+        val curPhase: MinerPhase,
         val curCampId: String?,
+        val probeGame: String?,
+        val probeStartedAtMs: Long,
         val settingsSnap: AppSettings,
         val cdSnap: Map<String, Long>,
         val authTok: String?,
@@ -953,7 +1099,8 @@ class DropsEngine(
                     if (now - lastSyncAt >= waitMs) {
                         cooldowns.entries.removeIf { it.value <= now }
                         syncCycle += 1
-                        val isFull = (phase == MinerPhase.WAITING_FOR_CAMPAIGN) || (syncCycle % 5 == 0)
+                        val isFull = (phase == MinerPhase.WAITING_FOR_CAMPAIGN) ||
+                            (phase != MinerPhase.PROBING && syncCycle % 5 == 0)
                         val syncOk = syncNow(quick = !isFull, claimAfter = false)
                         lastSyncAt = System.currentTimeMillis()
                         claimReadyDrops(runId)
@@ -1018,31 +1165,70 @@ class DropsEngine(
                     if (!isActive()) break
 
                     // 2) Channel Watchdog (30s)
-                    if (phase == MinerPhase.WATCHING && ch != null && (now - lastWatchdogAt >= 30_000L)) {
+                    if ((phase == MinerPhase.WATCHING || phase == MinerPhase.PROBING) && ch != null && (now - lastWatchdogAt >= 30_000L)) {
                         lastWatchdogAt = now
                         runCatching {
-                            val tok = synchronized(stateLock) { accessToken }
-                            val check = client.fetchChannelLiveAndCampaigns(ch.login, tok)
-                            val live = check.channel?.let {
-                                if (ch.fromDropsDirectory) it.copy(fromDropsDirectory = true) else it
-                            }
-                            val camp = synchronized(stateLock) { campaigns.firstOrNull { it.id == curCampId } }
-                            if (!DropLogic.isWatchdogChannelValid(live, camp, settingsSnap)) {
-                                cooldowns[ch.login.lowercase()] = System.currentTimeMillis() + 10L * 60_000L
-                                addLog("warn", "${ch.login} 오프라인/게임 변경/Drops 비활성 감지 — 채널 전환")
-                                if (pickChannelForTarget(keepCurrent = false, runId = runId)) {
-                                    variantUrl = null
-                                    variantFetchedAt = 0L
-                                    lastHlsAt = 0L
-                                    lastBeaconAt = 0L
-                                    lastSessionAt = 0L
-                                    lastProgressAt = System.currentTimeMillis()
+                            if (phase == MinerPhase.PROBING) {
+                                val (pGame, pStarted) = synchronized(stateLock) { probeGame to probeStartedAtMs }
+                                if (pGame == null || (System.currentTimeMillis() - pStarted) >= PROBE_DURATION_MS) {
+                                    if (pickChannelForTarget(keepCurrent = false, runId = runId)) {
+                                        variantUrl = null
+                                        variantFetchedAt = 0L
+                                        lastHlsAt = 0L
+                                        lastBeaconAt = 0L
+                                        lastSessionAt = 0L
+                                        lastProgressAt = System.currentTimeMillis()
+                                    }
+                                    return@runCatching
                                 }
-                            } else if (live != null) {
-                                synchronized(stateLock) {
-                                    if (isActive()) miner = miner.copy(activeChannel = live)
+                                val tok = synchronized(stateLock) { accessToken }
+                                val check = client.fetchChannelLiveAndCampaigns(ch.login, tok)
+                                val live = check.channel
+                                val blocked = settingsSnap.blockedChannels.map { it.lowercase() }.toSet()
+                                val validProbe = live != null &&
+                                    live.login.lowercase() !in blocked &&
+                                    DropLogic.normalizeGameName(live.gameName) == DropLogic.normalizeGameName(pGame)
+                                if (!validProbe) {
+                                    cooldowns[ch.login.lowercase()] = System.currentTimeMillis() + 10L * 60_000L
+                                    if (pickChannelForTarget(keepCurrent = false, runId = runId)) {
+                                        variantUrl = null
+                                        variantFetchedAt = 0L
+                                        lastHlsAt = 0L
+                                        lastBeaconAt = 0L
+                                        lastSessionAt = 0L
+                                        lastProgressAt = System.currentTimeMillis()
+                                    }
+                                } else {
+                                    val updated = if (ch.fromDropsDirectory) live!!.copy(fromDropsDirectory = true) else live!!
+                                    synchronized(stateLock) {
+                                        if (isActive()) miner = miner.copy(activeChannel = updated)
+                                    }
+                                    emitSnapshot()
                                 }
-                                emitSnapshot()
+                            } else {
+                                val tok = synchronized(stateLock) { accessToken }
+                                val check = client.fetchChannelLiveAndCampaigns(ch.login, tok)
+                                val live = check.channel?.let {
+                                    if (ch.fromDropsDirectory) it.copy(fromDropsDirectory = true) else it
+                                }
+                                val camp = synchronized(stateLock) { campaigns.firstOrNull { it.id == curCampId } }
+                                if (!DropLogic.isWatchdogChannelValid(live, camp, settingsSnap)) {
+                                    cooldowns[ch.login.lowercase()] = System.currentTimeMillis() + 10L * 60_000L
+                                    addLog("warn", "${ch.login} 오프라인/게임 변경/Drops 비활성 감지 — 채널 전환")
+                                    if (pickChannelForTarget(keepCurrent = false, runId = runId)) {
+                                        variantUrl = null
+                                        variantFetchedAt = 0L
+                                        lastHlsAt = 0L
+                                        lastBeaconAt = 0L
+                                        lastSessionAt = 0L
+                                        lastProgressAt = System.currentTimeMillis()
+                                    }
+                                } else if (live != null) {
+                                    synchronized(stateLock) {
+                                        if (isActive()) miner = miner.copy(activeChannel = live)
+                                    }
+                                    emitSnapshot()
+                                }
                             }
                         }
                     }
@@ -1050,7 +1236,7 @@ class DropsEngine(
                     if (!isActive()) break
 
                     // 3) Multi-chunk 160p30 HLS HEAD Heartbeat (every 20s)
-                    if (phase == MinerPhase.WATCHING && ch != null && (now - lastHlsAt >= 20_000L)) {
+                    if ((phase == MinerPhase.WATCHING || phase == MinerPhase.PROBING) && ch != null && (now - lastHlsAt >= 20_000L)) {
                         lastHlsAt = now
                         try {
                             if (variantUrl == null || (now - variantFetchedAt >= 15L * 60_000L)) {
@@ -1110,7 +1296,7 @@ class DropsEngine(
                     if (!isActive()) break
 
                     // 4) Minute-Watched GQL sendSpadeEvents + Beacon (every 59s)
-                    if (phase == MinerPhase.WATCHING && ch != null && (now - lastBeaconAt >= 59_000L)) {
+                    if ((phase == MinerPhase.WATCHING || phase == MinerPhase.PROBING) && ch != null && (now - lastBeaconAt >= 59_000L)) {
                         lastBeaconAt = now
                         if (userId.isBlank() || ch.streamId.isBlank() || ch.id.isBlank()) {
                             synchronized(stateLock) {
@@ -1158,7 +1344,7 @@ class DropsEngine(
                     if (!isActive()) break
 
                     // 5) Real-time dropCurrentSession poll (every 30s)
-                    if (phase == MinerPhase.WATCHING && ch != null && (now - lastSessionAt >= 30_000L)) {
+                    if ((phase == MinerPhase.WATCHING || phase == MinerPhase.PROBING) && ch != null && (now - lastSessionAt >= 30_000L)) {
                         lastSessionAt = now
                         try {
                             val tok = synchronized(stateLock) { accessToken }
@@ -1167,33 +1353,46 @@ class DropsEngine(
                                 if (sess != null) {
                                     var triggerSync = false
                                     var loggedMsg: String? = null
+                                    var matchedAny = false
                                     synchronized(stateLock) {
                                         if (isActive()) {
+                                            val activeDropId = miner.currentDropId
                                             campaigns = campaigns.map { c ->
                                                 if (c.status != "ACTIVE") return@map c
                                                 var campChanged = false
                                                 val newDrops = c.drops.map { d ->
-                                                    if (d.id != sess.dropID || sess.currentMinutesWatched <= d.currentMinutesWatched) {
+                                                    if (d.id != sess.dropID) {
                                                         d
                                                     } else {
-                                                        val prevM = d.currentMinutesWatched
-                                                        val reqM = d.requiredMinutesWatched
-                                                        campChanged = true
-                                                        lastProgressMin = sess.currentMinutesWatched
-                                                        lastProgressKey = "${c.id}:${d.id}"
-                                                        lastProgressAt = System.currentTimeMillis()
-                                                        miner = miner.copy(
-                                                            stalledCycles = 0,
-                                                            statusText = "${ch.displayName} 적립 중 · ${d.name} (${sess.currentMinutesWatched}/${reqM}분)",
-                                                        )
-                                                        loggedMsg = "실시간 진행도 상승: ${d.name} (${sess.currentMinutesWatched}/${reqM}분)"
-                                                        if (reqM > 0 && prevM < reqM && reqM <= sess.currentMinutesWatched) {
-                                                            triggerSync = true
+                                                        matchedAny = true
+                                                        if (sess.currentMinutesWatched <= d.currentMinutesWatched) {
+                                                            d
+                                                        } else {
+                                                            val prevM = d.currentMinutesWatched
+                                                            val reqM = d.requiredMinutesWatched
+                                                            campChanged = true
+                                                            lastProgressMin = sess.currentMinutesWatched
+                                                            lastProgressKey = "${c.id}:${d.id}"
+                                                            lastProgressAt = System.currentTimeMillis()
+                                                            if (d.id == activeDropId) {
+                                                                miner = miner.copy(
+                                                                    stalledCycles = 0,
+                                                                    statusText = "${ch.displayName} 적립 중 · ${d.name} (${sess.currentMinutesWatched}/${reqM}분)",
+                                                                )
+                                                            }
+                                                            loggedMsg = "실시간 진행도 상승: ${d.name} (${sess.currentMinutesWatched}/${reqM}분)"
+                                                            if (reqM > 0 && prevM < reqM && reqM <= sess.currentMinutesWatched) {
+                                                                triggerSync = true
+                                                            }
+                                                            d.copy(currentMinutesWatched = sess.currentMinutesWatched)
                                                         }
-                                                        d.copy(currentMinutesWatched = sess.currentMinutesWatched)
                                                     }
                                                 }
                                                 if (campChanged) c.copy(drops = newDrops) else c
+                                            }
+                                            if (!matchedAny) {
+                                                triggerSync = true
+                                                loggedMsg = "신규 드롭스 세션 감지 — 인벤토리 즉시 동기화"
                                             }
                                         }
                                     }
@@ -1244,7 +1443,10 @@ class DropsEngine(
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         synchronized(stateLock) {
+            val prevGames = DropLogic.getWatchedGames(settings).map { DropLogic.normalizeGameName(it) }.toSet()
             settings = DropLogic.sanitizeSettings(transform(settings))
+            val nextGames = DropLogic.getWatchedGames(settings).map { DropLogic.normalizeGameName(it) }.toSet()
+            (nextGames - prevGames).forEach { probeCooldowns.remove(it) }
         }
         persistState()
         emitSnapshot()
@@ -1314,5 +1516,7 @@ class DropsEngine(
     companion object {
         private const val TOKEN_REFRESH_MARGIN_SEC = 300L
         private const val MAX_CLAIM_RETRIES = 5
+        private const val PROBE_DURATION_MS = 180_000L
+        private const val PROBE_COOLDOWN_MS = 1_200_000L
     }
 }

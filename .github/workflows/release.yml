@@ -190,10 +190,10 @@ jobs:
           - \`SHA256SUMS.txt\` — 배포 파일 SHA-256 체크섬
 
           ### 주요 변경 사항 / Highlights
+          - **신규 드롭스 자동 탐색(`probing`)**: 진행 가능한 무료 드롭스가 없을 때 관심 게임(\`tarkovWatchlistAutoStart\` + \`enabledGameNames\`)의 \`DROPS_ENABLED\` 방송에 3분간 탐색 신호를 보내고, \`dropCurrentSession\`에 새 드롭스가 잡히면 즉시 인벤토리를 동기화해 \`watching\`으로 전환(미감지 시 20분 쿨다운). 타르코프 일차 캠페인(\`Day 2+\`)처럼 공개 조회에 누락되는 캠페인도 자동 감지
+          - **계정 연동 상태 정확도 개선**: \`CHANNEL_LIVE_AND_DROPS_QUERY\`에 \`self { isAccountConnected }\` 및 인증 토큰을 전달해 연동된 캠페인(예: Sub Reward)이 정확히 \`연동됨\`으로 표시
+          - **완료된 보조 드롭 상태 표시 보호**: 같은 캠페인의 완료된 보조 드롭(예: Quest Drops)이 현재 시청 중인 드롭의 상태 텍스트를 덮어쓰지 않도록 수정
           - **초경량 무영상(Streamless) 엔진 통합**: Android / Windows PC / OpenWrt 모두 \`TV Device OAuth + 160p30 멀티청크 HLS HEAD + GQL sendSpadeEvents & Beacon + dropCurrentSession 실시간 폴링 + 자동 수령\` 동일 프로토콜 사용
-          - **Android 신규 앱**: WebView 없음, \`SYSTEM_ALERT_WINDOW\`(다른 앱 위에 표시) 권한 없음, R8 경량화, \`AndroidKeyStore\` 토큰 암호화, Android 15 호환 \`specialUse\` 포그라운드 서비스
-          - **Windows PC 전환**: 무거운 백그라운드 Chromium 160p 동영상 재생 및 CDP 숨김 창 제거 → TV 기기 로그인 + 순수 Node HTTP 엔진으로 RAM/네트워크/안정성 대폭 개선
-          - Escape from Tarkov 우선 지원 (무료 시청 드롭스 / 유료 구독 전용 드롭스 자동 분리) 및 전체 활성 Twitch 드롭스 캠페인 지원
           - **보안 주의**: OpenWrt 웹 대시보드 포트는 내부망(LAN) 전용이며 직접 지정해야 합니다. 절대 WAN으로 외부 노출하지 마세요.
           - **타르코프 연동**: 인게임 수령을 위해 BSG 프로필(\`https://www.escapefromtarkov.com/profile\`)에서 Twitch 계정을 먼저 연동하세요.
           EOF

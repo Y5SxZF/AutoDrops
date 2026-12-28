@@ -40,7 +40,8 @@ export function Sidebar({
   );
 
   const isRunning = snapshot.miner.running;
-  const isWaiting = snapshot.miner.phase === 'waiting_for_campaign';
+  const isWaiting =
+    snapshot.miner.phase === 'waiting_for_campaign' || snapshot.miner.phase === 'probing';
 
   return (
     <aside className="sidebar">
@@ -64,11 +65,13 @@ export function Sidebar({
             ? '엔진 대기 중'
             : snapshot.miner.phase === 'watching'
               ? '무영상 적립 중'
-              : snapshot.miner.phase === 'claiming'
-                ? '보상 자동 수령 중'
-                : snapshot.miner.phase === 'waiting_for_campaign'
-                  ? '새 캠페인 대기 중'
-                  : '동기화 · 탐색 중'}
+              : snapshot.miner.phase === 'probing'
+                ? '신규 드롭스 탐색 중'
+                : snapshot.miner.phase === 'claiming'
+                  ? '보상 자동 수령 중'
+                  : snapshot.miner.phase === 'waiting_for_campaign'
+                    ? '새 캠페인 대기 중'
+                    : '동기화 · 탐색 중'}
         </span>
       </div>
 
