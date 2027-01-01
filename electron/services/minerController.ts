@@ -96,6 +96,7 @@ export class MinerController {
   private publicTarkovCampaignsRaw: any[] = [];
   private claimedDropIds = new Set<string>();
   private claimedInstanceIds = new Set<string>();
+  private observedDropMinutes = new Map<string, number>();
   private tarkovLiveChannels: LiveChannel[] = [];
   private gameEventDrops: GameEventDrop[] = [];
   private logs: ActivityLogEntry[] = [];
@@ -221,6 +222,19 @@ export class MinerController {
       this.claimedDropIds,
       this.claimedInstanceIds,
     );
+    for (const c of this.campaigns) {
+      for (const d of c.drops) {
+        const obs = this.observedDropMinutes.get(d.id) ?? 0;
+        if (obs > d.currentMinutesWatched) {
+          d.currentMinutesWatched = obs;
+          d.isClaimable =
+            Boolean(d.dropInstanceID) &&
+            !d.isClaimed &&
+            d.isWatchable &&
+            obs >= d.requiredMinutesWatched;
+        }
+      }
+    }
   }
 
   private isRunActive(token: number): boolean {
@@ -660,6 +674,7 @@ export class MinerController {
     this.inventoryInProgressRaw = [];
     this.detailCampaignsRaw.clear();
     this.gameEventDrops = [];
+    this.observedDropMinutes.clear();
     this.claimBackoff.clear();
     this.failedCooldowns.clear();
     this.probeCooldowns.clear();
@@ -910,6 +925,10 @@ export class MinerController {
   }
 
   private handleSessionProgress(session: DropSessionInfo, channel: LiveChannel): void {
+    const prevObs = this.observedDropMinutes.get(session.dropID) ?? 0;
+    if (session.currentMinutesWatched > prevObs) {
+      this.observedDropMinutes.set(session.dropID, session.currentMinutesWatched);
+    }
     let triggerSync = false;
     let loggedMsg: string | null = null;
     let matchedAny = false;
@@ -923,6 +942,11 @@ export class MinerController {
         if (session.currentMinutesWatched > prevM) {
           d.currentMinutesWatched = session.currentMinutesWatched;
           const reqM = d.requiredMinutesWatched;
+          d.isClaimable =
+            Boolean(d.dropInstanceID) &&
+            !d.isClaimed &&
+            d.isWatchable &&
+            session.currentMinutesWatched >= reqM;
           this.miner.stalledCycles = 0;
           this.lastDropMinutes = session.currentMinutesWatched;
           this.lastDropProgressKey = `${c.id}:${d.id}`;
@@ -930,7 +954,9 @@ export class MinerController {
           if (d.id === activeDropId) {
             this.miner.statusText = `${channel.displayName} 적립 중 · ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
           }
-          loggedMsg = `실시간 진행도 상승: ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
+          if (prevM < reqM || d.id === activeDropId) {
+            loggedMsg = `실시간 진행도 상승: ${d.name} (${session.currentMinutesWatched}/${reqM}분)`;
+          }
           if (reqM > 0 && prevM < reqM && reqM <= session.currentMinutesWatched) {
             triggerSync = true;
           }

@@ -1180,6 +1180,54 @@ chunks/seg-2.ts
             self.assertIn("거부", daemon.device_auth["message"])
             daemon.shutdown()
 
+    def test_channel_query_omits_self_without_token_and_falls_back(self):
+        client = TwitchHeadlessClient()
+        calls = []
+
+        def fake_gql(query=None, variables=None, token=None, body_override=None):
+            calls.append((query, token))
+            if len(calls) == 1:
+                return {"data": {"user": None, "channel": {"viewerDropCampaigns": [{"id": "c1"}]}}}
+            if len(calls) == 2:
+                return {
+                    "errors": [{"message": "service error"}],
+                    "data": {"user": None, "channel": {"viewerDropCampaigns": None}},
+                }
+            return {"data": {"user": None, "channel": {"viewerDropCampaigns": [{"id": "c1"}]}}}
+
+        with patch.object(client, "gql", side_effect=fake_gql):
+            _, camps1 = client.fetch_channel_live_and_campaigns("pestily", token=None)
+            self.assertEqual([c["id"] for c in camps1], ["c1"])
+            self.assertNotIn("isAccountConnected", calls[0][0])
+            self.assertIsNone(calls[0][1])
+
+            _, camps2 = client.fetch_channel_live_and_campaigns("pestily", token="tok-abc")
+            self.assertEqual([c["id"] for c in camps2], ["c1"])
+            self.assertIn("isAccountConnected", calls[1][0])
+            self.assertEqual(calls[1][1], "tok-abc")
+            self.assertNotIn("isAccountConnected", calls[2][0])
+            self.assertIsNone(calls[2][1])
+
+    def test_observed_drop_minutes_prevents_public_preview_reset_bounce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = RouterMinerDaemon(tmp, skip_boot_network=True)
+            daemon.access_token = "tok"
+            daemon.user = {"id": "1", "login": "tester", "displayName": "tester"}
+            daemon.public_raw_campaigns = [TARKOV_MIXED]
+            daemon._observed_drop_minutes["free-1"] = 4042
+
+            merged = merge_campaigns([], [], [], [TARKOV_MIXED])
+            with patch.object(
+                daemon.client, "fetch_full_account_data", return_value=(daemon.user, merged, [])
+            ), patch.object(daemon, "refresh_public_tarkov_preview", return_value=True):
+                res = daemon.sync_now(quick=False, claim_after=False)
+            self.assertTrue(res["ok"])
+            free_drop = [d for d in daemon.campaigns[0]["drops"] if d["id"] == "free-1"][0]
+            self.assertEqual(free_drop["currentMinutesWatched"], 4042)
+            self.assertFalse(free_drop["isClaimable"])
+            self.assertIsNone(select_next_target_campaign(daemon.campaigns, daemon.settings, 1798448400.0))
+            daemon.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

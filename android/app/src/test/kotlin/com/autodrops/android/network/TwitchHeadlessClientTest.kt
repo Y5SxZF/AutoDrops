@@ -330,4 +330,39 @@ class TwitchHeadlessClientTest {
         assertEquals(0, hb.totalCount)
         assertEquals("JSON error payload", hb.errorDetail)
     }
+
+    @Test
+    fun omitsSelfFieldWithoutTokenAndFallsBackToPublicQueryOnServiceError() {
+        // 1) Unauthenticated: must omit isAccountConnected and Authorization header
+        server.enqueue(
+            MockResponse().setBody(
+                """{"data":{"user":{"id":"b1","login":"pestily","displayName":"Pestily","stream":{"id":"s1","title":"Drops","viewersCount":100,"game":{"id":"491931","name":"Escape from Tarkov","displayName":"Escape from Tarkov"},"freeformTags":[{"name":"DropsEnabled"}]}},"channel":{"id":"b1","name":"pestily","viewerDropCampaigns":[{"id":"camp-1","name":"Sub Reward","game":{"id":"491931","name":"Escape from Tarkov","displayName":"Escape from Tarkov"}}]}}}""",
+            ),
+        )
+        val unauth = client.fetchChannelLiveAndCampaigns("pestily", token = null)
+        assertEquals(1, unauth.campaigns.size)
+        val unauthReq = server.takeRequest()
+        assertEquals(null, unauthReq.getHeader("Authorization"))
+        assertFalse(unauthReq.body.readUtf8().contains("isAccountConnected"))
+
+        // 2) Authenticated error with viewerDropCampaigns: null -> fallback to public query
+        server.enqueue(
+            MockResponse().setBody(
+                """{"errors":[{"message":"service error"}],"data":{"user":{"id":"b1","login":"pestily","displayName":"Pestily","stream":null},"channel":{"id":"b1","name":"pestily","viewerDropCampaigns":null}}}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """{"data":{"user":{"id":"b1","login":"pestily","displayName":"Pestily","stream":{"id":"s1","title":"Drops","viewersCount":100,"game":{"id":"491931","name":"Escape from Tarkov","displayName":"Escape from Tarkov"},"freeformTags":[{"name":"DropsEnabled"}]}},"channel":{"id":"b1","name":"pestily","viewerDropCampaigns":[{"id":"camp-1","name":"Sub Reward","game":{"id":"491931","name":"Escape from Tarkov","displayName":"Escape from Tarkov"}}]}}}""",
+            ),
+        )
+        val fallback = client.fetchChannelLiveAndCampaigns("pestily", token = "tok-abc")
+        assertEquals(1, fallback.campaigns.size)
+        val authReq = server.takeRequest()
+        assertEquals("OAuth tok-abc", authReq.getHeader("Authorization"))
+        assertTrue(authReq.body.readUtf8().contains("isAccountConnected"))
+        val fbReq = server.takeRequest()
+        assertEquals(null, fbReq.getHeader("Authorization"))
+        assertFalse(fbReq.body.readUtf8().contains("isAccountConnected"))
+    }
 }

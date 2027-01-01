@@ -40,6 +40,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import java.time.Instant
@@ -97,6 +98,7 @@ class DropsEngine(
 
     private val claimedDropIds = ConcurrentHashMap.newKeySet<String>()
     private val claimedInstanceIds = ConcurrentHashMap.newKeySet<String>()
+    private val observedDropMinutes = ConcurrentHashMap<String, Int>()
     private val cooldowns = ConcurrentHashMap<String, Long>()
     private val probeCooldowns = ConcurrentHashMap<String, Long>()
     private val claimFailures = ConcurrentHashMap<String, ClaimFailure>()
@@ -204,7 +206,25 @@ class DropsEngine(
             publicCampaigns = publicRaw,
             priorityOrder = settings.campaignPriorityOrder,
         )
-        campaigns = DropLogic.applyClaimedOverrides(merged, claimedDropIds, claimedInstanceIds)
+        campaigns = DropLogic.applyClaimedOverrides(merged, claimedDropIds, claimedInstanceIds).map { camp ->
+            var changed = false
+            val updatedDrops = camp.drops.map { d ->
+                val obs = observedDropMinutes[d.id] ?: 0
+                if (obs > d.currentMinutesWatched) {
+                    changed = true
+                    d.copy(
+                        currentMinutesWatched = obs,
+                        isClaimable = !d.dropInstanceID.isNullOrBlank() &&
+                            !d.isClaimed &&
+                            d.isWatchable &&
+                            obs >= d.requiredMinutesWatched,
+                    )
+                } else {
+                    d
+                }
+            }
+            if (changed) camp.copy(drops = updatedDrops) else camp
+        }
     }
 
     private fun emitSnapshot() {
@@ -558,18 +578,20 @@ class DropsEngine(
         emitSnapshot()
     }
 
-    suspend fun loginWithToken(rawToken: String): Pair<Boolean, String?> {
+    suspend fun loginWithToken(rawToken: String): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
         var clean = rawToken.trim()
         if (clean.lowercase().startsWith("oauth ")) clean = clean.substring(6).trim()
-        if (clean.isEmpty()) return false to "토큰이 비어 있습니다."
-        return try {
+        if (clean.isEmpty()) return@withContext false to "토큰이 비어 있습니다."
+        try {
             val info = client.validateToken(clean)
-                ?: return false to "유효하지 않은 Twitch OAuth 토큰입니다."
+                ?: return@withContext false to "유효하지 않은 Twitch OAuth 토큰입니다."
             deviceJob?.cancel()
             completeLogin(clean, null, info, info.expiresInSec)
             true to null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            false to "토큰 검증 오류: ${e.message}"
+            false to "토큰 검증 오류: ${e.message ?: e.javaClass.simpleName}"
         }
     }
 
@@ -611,6 +633,7 @@ class DropsEngine(
             inventoryRaw = emptyList()
             detailsRaw.clear()
             gameEventDrops = emptyList()
+            observedDropMinutes.clear()
             claimFailures.clear()
             cooldowns.clear()
             probeCooldowns.clear()
@@ -631,26 +654,26 @@ class DropsEngine(
         quick: Boolean = false,
         claimAfter: Boolean = false,
         waitForLock: Boolean = false,
-    ): Boolean {
+    ): Boolean = withContext(Dispatchers.IO) {
         if (waitForLock) {
             syncMutex.lock()
         } else if (!syncMutex.tryLock()) {
-            return true
+            return@withContext true
         }
         synchronized(stateLock) { isSyncing = true }
         emitSnapshot()
         try {
             if (!quick) refreshPublicTarkovPreview()
-            if (synchronized(stateLock) { accessToken.isNullOrBlank() }) return false
+            if (synchronized(stateLock) { accessToken.isNullOrBlank() }) return@withContext false
             refreshTokenIfNeeded(force = false)
-            var tok = synchronized(stateLock) { accessToken } ?: return false
+            var tok = synchronized(stateLock) { accessToken } ?: return@withContext false
 
             for (attempt in 0..1) {
                 try {
                     if (quick) {
                         val (u, inv, ged) = client.fetchInventoryOnly(tok)
                         synchronized(stateLock) {
-                            if (accessToken == null) return false
+                            if (accessToken == null) return@withContext false
                             user = u
                             inventoryRaw = inv
                             if (ged.isNotEmpty()) gameEventDrops = ged
@@ -661,7 +684,7 @@ class DropsEngine(
                         val full = client.fetchAccountFull(tok)
                         val activeIds = mutableSetOf<String>()
                         synchronized(stateLock) {
-                            if (accessToken == null) return false
+                            if (accessToken == null) return@withContext false
                             user = full.user
                             dashboardRaw = full.dashboard
                             inventoryRaw = full.inventoryInProgress
@@ -709,7 +732,7 @@ class DropsEngine(
                     persistState()
                     emitSnapshot()
                     if (claimAfter) claimReadyDrops(null)
-                    return true
+                    return@withContext true
                 } catch (e: TwitchAuthException) {
                     if (attempt == 0 && refreshTokenIfNeeded(force = true, failedToken = tok)) {
                         tok = synchronized(stateLock) { accessToken } ?: break
@@ -718,10 +741,12 @@ class DropsEngine(
                     throw e
                 }
             }
-            return false
+            return@withContext false
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             addLog("error", "동기화 오류: ${e.message}")
-            return false
+            return@withContext false
         } finally {
             synchronized(stateLock) { isSyncing = false }
             emitSnapshot()
@@ -1481,6 +1506,7 @@ class DropsEngine(
                             if (!tok.isNullOrBlank() && ch.id.isNotBlank()) {
                                 val sess = client.fetchCurrentDropSession(tok, ch.id)
                                 if (sess != null) {
+                                    observedDropMinutes.merge(sess.dropID, sess.currentMinutesWatched, ::maxOf)
                                     var triggerSync = false
                                     var loggedMsg: String? = null
                                     var matchedAny = false
@@ -1510,11 +1536,19 @@ class DropsEngine(
                                                                     statusText = "${ch.displayName} 적립 중 · ${d.name} (${sess.currentMinutesWatched}/${reqM}분)",
                                                                 )
                                                             }
-                                                            loggedMsg = "실시간 진행도 상승: ${d.name} (${sess.currentMinutesWatched}/${reqM}분)"
+                                                            if (prevM < reqM || d.id == activeDropId) {
+                                                                loggedMsg = "실시간 진행도 상승: ${d.name} (${sess.currentMinutesWatched}/${reqM}분)"
+                                                            }
                                                             if (reqM > 0 && prevM < reqM && reqM <= sess.currentMinutesWatched) {
                                                                 triggerSync = true
                                                             }
-                                                            d.copy(currentMinutesWatched = sess.currentMinutesWatched)
+                                                            d.copy(
+                                                                currentMinutesWatched = sess.currentMinutesWatched,
+                                                                isClaimable = !d.dropInstanceID.isNullOrBlank() &&
+                                                                    !d.isClaimed &&
+                                                                    d.isWatchable &&
+                                                                    sess.currentMinutesWatched >= reqM,
+                                                            )
                                                         }
                                                     }
                                                 }

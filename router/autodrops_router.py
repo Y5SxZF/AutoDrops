@@ -284,6 +284,46 @@ USERS_LIVE_STATUS_QUERY = """query UsersLiveStatus($ids: [ID!]!) {
   }
 }"""
 
+CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY = """query ChannelLiveAndDrops($login: String!) {
+  user(login: $login) {
+    id
+    login
+    displayName
+    stream {
+      id
+      title
+      viewersCount
+      game { id name displayName }
+      freeformTags { name }
+    }
+  }
+  channel(name: $login) {
+    id
+    name
+    viewerDropCampaigns {
+      id
+      name
+      status
+      startAt
+      endAt
+      detailsURL
+      accountLinkURL
+      game { id name displayName boxArtURL(width: 144, height: 192) }
+      allow { isEnabled channels { id name displayName } }
+      timeBasedDrops {
+        id
+        name
+        startAt
+        endAt
+        requiredMinutesWatched
+        requiredSubs
+        preconditionDrops { id }
+        benefitEdges { benefit { id name imageAssetURL } }
+      }
+    }
+  }
+}"""
+
 CHANNEL_LIVE_AND_DROPS_QUERY = """query ChannelLiveAndDrops($login: String!) {
   user(login: $login) {
     id
@@ -1280,10 +1320,20 @@ class TwitchHeadlessClient:
     def fetch_channel_live_and_campaigns(
         self, login: str, token: Optional[str] = None
     ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-        res = self.gql(CHANNEL_LIVE_AND_DROPS_QUERY, {"login": login.lower()}, token=token)
+        vars_dict = {"login": login.lower()}
+        use_auth = bool(token)
+        res = self.gql(
+            CHANNEL_LIVE_AND_DROPS_QUERY if use_auth else CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY,
+            vars_dict,
+            token=token if use_auth else None,
+        )
         data = res.get("data") or {}
-        u = data.get("user")
         ch_data = data.get("channel") or {}
+        if use_auth and ch_data.get("viewerDropCampaigns") is None and res.get("errors"):
+            res = self.gql(CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY, vars_dict, token=None)
+            data = res.get("data") or {}
+            ch_data = data.get("channel") or {}
+        u = data.get("user")
         raw_camps = ch_data.get("viewerDropCampaigns") or []
         live: Optional[Dict[str, Any]] = None
         if isinstance(u, dict) and u.get("stream") and u.get("login"):
@@ -1840,6 +1890,7 @@ class RouterMinerDaemon:
         self.logs: List[Dict[str, str]] = []
         self.cooldowns: Dict[str, float] = {}
         self._claim_failures: Dict[str, Dict[str, Any]] = {}
+        self._observed_drop_minutes: Dict[str, int] = {}
         self._probe_cooldowns: Dict[str, float] = {}
         self._probe_game: Optional[str] = None
         self._probe_started_at: float = 0.0
@@ -2283,6 +2334,7 @@ class RouterMinerDaemon:
             self.token_expires_at = None
             self.user = None
             self.game_event_drops = []
+            self._observed_drop_minutes.clear()
             self._claim_failures.clear()
             self.campaigns = merge_campaigns(
                 [], [], [], self.public_raw_campaigns, self.settings.get("campaignPriorityOrder", [])
@@ -2358,6 +2410,7 @@ class RouterMinerDaemon:
                                 prio,
                                 existing_raw=existing_raw,
                             )
+                            self._apply_observed_drop_minutes(self.campaigns)
                             self.miner["lastSyncAt"] = now_iso()
                     else:
                         user, merged, ged_list = self.client.fetch_full_account_data(
@@ -2366,6 +2419,7 @@ class RouterMinerDaemon:
                         with self.lock:
                             if user:
                                 self.user = user
+                            self._apply_observed_drop_minutes(merged)
                             self.campaigns = merged
                             self.game_event_drops = ged_list
                             self.miner["lastSyncAt"] = now_iso()
@@ -2385,6 +2439,25 @@ class RouterMinerDaemon:
         finally:
             with self.lock:
                 self.is_syncing = False
+
+    def _apply_observed_drop_minutes(self, campaigns: List[Dict[str, Any]]) -> None:
+        if not self._observed_drop_minutes:
+            return
+        for c in campaigns:
+            for d in c.get("drops", []):
+                did = d.get("id")
+                obs = self._observed_drop_minutes.get(did, 0) if did else 0
+                cur = _safe_int(d.get("currentMinutesWatched"), 0)
+                if obs > cur:
+                    d["currentMinutesWatched"] = obs
+                    req_m = _safe_int(d.get("requiredMinutesWatched"), 0)
+                    d["isClaimable"] = (
+                        bool(d.get("dropInstanceID"))
+                        and not bool(d.get("isClaimed"))
+                        and bool(d.get("isWatchable"))
+                        and req_m > 0
+                        and obs >= req_m
+                    )
 
     def _campaign_to_raw(self, c: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -3182,6 +3255,9 @@ class RouterMinerDaemon:
                                     matched_any = False
                                     with self.lock:
                                         if _is_active():
+                                            prev_obs = self._observed_drop_minutes.get(s_drop_id, 0)
+                                            if s_min > prev_obs:
+                                                self._observed_drop_minutes[s_drop_id] = s_min
                                             active_drop_id = self.miner.get("currentDropId")
                                             for c in self.campaigns:
                                                 if c.get("status") != "ACTIVE":
@@ -3193,6 +3269,13 @@ class RouterMinerDaemon:
                                                         if s_min > prev_m:
                                                             d["currentMinutesWatched"] = s_min
                                                             req_m = _safe_int(d.get("requiredMinutesWatched"), 0)
+                                                            d["isClaimable"] = (
+                                                                bool(d.get("dropInstanceID"))
+                                                                and not bool(d.get("isClaimed"))
+                                                                and bool(d.get("isWatchable"))
+                                                                and req_m > 0
+                                                                and s_min >= req_m
+                                                            )
                                                             self.miner["stalledCycles"] = 0
                                                             last_progress_min = s_min
                                                             last_progress_key = f"{c['id']}:{d['id']}"
@@ -3201,7 +3284,8 @@ class RouterMinerDaemon:
                                                                 self.miner["statusText"] = (
                                                                     f"{ch['displayName']} 시청 중 · {d['name']} ({s_min}/{req_m}분)"
                                                                 )
-                                                            logged_msg = f"실시간 진행도 상승: {d['name']} ({s_min}/{req_m}분)"
+                                                            if prev_m < req_m or d.get("id") == active_drop_id:
+                                                                logged_msg = f"실시간 진행도 상승: {d['name']} ({s_min}/{req_m}분)"
                                                             if req_m > 0 and prev_m < req_m <= s_min:
                                                                 trigger_sync = True
                                                         break

@@ -50,6 +50,18 @@ import com.autodrops.android.ui.theme.EmeraldBright
 import com.autodrops.android.ui.theme.TextPrimary
 import com.autodrops.android.ui.theme.TextSecondary
 import com.autodrops.android.ui.theme.TwitchPurple
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val LOCAL_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+private fun formatLocalLogTime(iso: String): String =
+    runCatching {
+        Instant.parse(iso).atZone(ZoneId.systemDefault()).format(LOCAL_TIME_FMT)
+    }.getOrElse {
+        iso.drop(11).take(8)
+    }
 
 @Composable
 fun SettingsScreen(
@@ -204,7 +216,7 @@ fun SettingsScreen(
                                     else -> Color(0xFFCBD5E1)
                                 }
                                 Text(
-                                    text = "${log.timestamp.drop(11).take(8)}  ${log.message}",
+                                    text = "${formatLocalLogTime(log.timestamp)}  ${log.message}",
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
                                     color = col,

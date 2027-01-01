@@ -364,11 +364,21 @@ class TwitchHeadlessClient(
 
     fun fetchChannelLiveAndCampaigns(login: String, token: String? = null): ChannelCheckResult {
         val vars = buildJsonObject { put("login", login.lowercase()) }
-        val res = gql(CHANNEL_LIVE_AND_DROPS_QUERY, vars, token = token)
-        val data = res.obj("data") ?: return ChannelCheckResult(null, emptyList())
-        val rawCamps = data.obj("channel")?.arr("viewerDropCampaigns")
+        val useAuth = !token.isNullOrBlank()
+        var res = gql(
+            if (useAuth) CHANNEL_LIVE_AND_DROPS_QUERY else CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY,
+            vars,
+            token = if (useAuth) token else null,
+        )
+        var data = res.obj("data")
+        if (useAuth && data?.obj("channel")?.arr("viewerDropCampaigns") == null && res.arr("errors") != null) {
+            res = gql(CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY, vars, token = null)
+            data = res.obj("data")
+        }
+        val finalData = data ?: return ChannelCheckResult(null, emptyList())
+        val rawCamps = finalData.obj("channel")?.arr("viewerDropCampaigns")
         val campObjects = rawCamps?.mapNotNull { it as? JsonObject }.orEmpty()
-        val live = data.obj("user")?.let { DropLogic.parseLiveChannel(it, rawCamps) }
+        val live = finalData.obj("user")?.let { DropLogic.parseLiveChannel(it, rawCamps) }
         return ChannelCheckResult(live, campObjects)
     }
 
@@ -886,6 +896,30 @@ class TwitchHeadlessClient(
       id title viewersCount
       game { id name displayName }
       freeformTags { name }
+    }
+  }
+}"""
+
+        const val CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY = """query ChannelLiveAndDrops(${'$'}login: String!) {
+  user(login: ${'$'}login) {
+    id login displayName
+    stream {
+      id title viewersCount
+      game { id name displayName }
+      freeformTags { name }
+    }
+  }
+  channel(name: ${'$'}login) {
+    id name
+    viewerDropCampaigns {
+      id name status startAt endAt detailsURL accountLinkURL
+      game { id name displayName boxArtURL(width: 144, height: 192) }
+      allow { isEnabled channels { id name displayName } }
+      timeBasedDrops {
+        id name startAt endAt requiredMinutesWatched requiredSubs
+        preconditionDrops { id }
+        benefitEdges { benefit { id name imageAssetURL } }
+      }
     }
   }
 }"""

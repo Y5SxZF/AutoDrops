@@ -299,4 +299,53 @@ describe('TwitchHeadlessClient', () => {
       client.destroy();
     }
   });
+
+  it('omits self field without token and falls back on viewerDropCampaigns null error', async () => {
+    const seen: Array<{ auth?: string; query: string }> = [];
+    const responses = [
+      jsonResponse({
+        data: {
+          user: { id: 'b1', login: 'pestily', displayName: 'Pestily', stream: null },
+          channel: { id: 'b1', name: 'pestily', viewerDropCampaigns: [{ id: 'c1', name: 'Sub Reward' }] },
+        },
+      }),
+      jsonResponse({
+        errors: [{ message: 'service error' }],
+        data: {
+          user: { id: 'b1', login: 'pestily', displayName: 'Pestily', stream: null },
+          channel: { id: 'b1', name: 'pestily', viewerDropCampaigns: null },
+        },
+      }),
+      jsonResponse({
+        data: {
+          user: { id: 'b1', login: 'pestily', displayName: 'Pestily', stream: null },
+          channel: { id: 'b1', name: 'pestily', viewerDropCampaigns: [{ id: 'c1', name: 'Sub Reward' }] },
+        },
+      }),
+    ];
+    let idx = 0;
+    const client = new TwitchHeadlessClient({
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const headers = init?.headers as Record<string, string>;
+        seen.push({ auth: headers.Authorization, query: String(body.query ?? '') });
+        return responses[idx++]!;
+      },
+    });
+    try {
+      const r1 = await client.fetchChannelLiveAndCampaigns('pestily', null);
+      expect(r1.campaigns).toHaveLength(1);
+      expect(seen[0]?.auth).toBeUndefined();
+      expect(seen[0]?.query).not.toContain('isAccountConnected');
+
+      const r2 = await client.fetchChannelLiveAndCampaigns('pestily', 'tok-abc');
+      expect(r2.campaigns).toHaveLength(1);
+      expect(seen[1]?.auth).toBe('OAuth tok-abc');
+      expect(seen[1]?.query).toContain('isAccountConnected');
+      expect(seen[2]?.auth).toBeUndefined();
+      expect(seen[2]?.query).not.toContain('isAccountConnected');
+    } finally {
+      client.destroy();
+    }
+  });
 });

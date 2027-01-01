@@ -190,9 +190,11 @@ jobs:
           - \`SHA256SUMS.txt\` — 배포 파일 SHA-256 체크섬
 
           ### 주요 변경 사항 / Highlights
-          - **[긴급 수정] Android 실기기 \`HLS HEAD\` 정규식 크래시(\`PatternSyntaxException\`) 해결**: Android ART(ICU 정규식 엔진)에서 이스케이프되지 않은 \`}\`가 매 20초마다 예외를 발생시켜 \`HLS HEAD\` 하트비트가 전송되지 않던 치명적 버그 수정(\`\\}\` 이스케이프 + \`#EXTM3U\` 빠른 경로 + ICU 정규식 검증 테스트 추가)
-          - **HTTP/2 호환성 개선**: OkHttp \`sendHlsHeadHeartbeat\`에서 수동 \`Connection: close\` / \`keep-alive\` 헤더 제거 및 세그먼트 전체 실패 시 원인 로그(\`errorDetail\`) 노출
-          - **포함된 \`v1.1.2\` 안정성 수정**: Android \`NetworkCallback\` 오프라인 영구 잠금 해제, \`PARTIAL_WAKE_LOCK\` + \`WifiLock\` 상시 유지 및 단조 시계 적용, \`syncNow\` 경합 대기 및 \`NO_IDS\` 자가 복구, 데스크탑 Chrome UA 통일, 3개 플랫폼 기기 로그인 일시 오류 재시도 및 브라우저 우선 열기
+          - **Android 16 실기기 동적 검증 완료**: 실제 디바이스에서 공개 조회 · TV 기기 로그인 · 브라우저 우선 열기 · 포그라운드 서비스(\`specialUse\`) · \`WakeLock\`/\`WifiLock\` · \`HLS HTTP 200 (15/15)\` · \`Beacon gql:204+beacon:204\` · 화면 꺼짐 백그라운드 유지 · \`AndroidKeyStore\` 재시작 유지 검증
+          - **Android 수동 토큰 로그인 \`NetworkOnMainThreadException\` 수정**: \`loginWithToken\` / \`syncNow\`를 \`Dispatchers.IO\`로 이동해 \`토큰 검증 오류: null\` 버그 해결
+          - **비로그인 공개 드롭스 조회 오류 수정 (3개 플랫폼 공통)**: OAuth 토큰이 없을 때 \`CHANNEL_LIVE_AND_DROPS_QUERY\`에서 \`self { isAccountConnected }\`를 제외(\`CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY\`)하고 인증 오류 응답 시 공개 쿼리로 폴백해 비로그인 상태에서도 활성 캠페인이 정상 표시되도록 수정
+          - **완료된 공개 미리보기 드롭 5분 반복 재연결 방지 (3개 플랫폼 공통)**: \`dropCurrentSession\`에서 확인한 시청 분(\`observedDropMinutes\`)을 전체 동기화 이후에도 유지해 이미 완료된 보조 드롭(예: Quest Drops)이 \`0/15\`로 초기화·재연결·로그 스팸되던 현상 해결
+          - **Android UI 개선**: 다크 테마 상태바·내비게이션바 아이콘을 밝은 색(\`SystemBarStyle.dark\`)으로 수정하고, 실시간 로그 시각을 기기 로컬 타임존으로 표시
           - **보안 주의**: OpenWrt 웹 대시보드 포트는 내부망(LAN) 전용이며 직접 지정해야 합니다. 절대 WAN으로 외부 노출하지 마세요.
           - **타르코프 연동**: 인게임 수령을 위해 BSG 프로필(\`https://www.escapefromtarkov.com/profile\`)에서 Twitch 계정을 먼저 연동하세요.
           EOF

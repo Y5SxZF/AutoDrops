@@ -228,6 +228,46 @@ export const USERS_LIVE_STATUS_QUERY = `query UsersLiveStatus($ids: [ID!]!) {
   }
 }`;
 
+export const CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY = `query ChannelLiveAndDrops($login: String!) {
+  user(login: $login) {
+    id
+    login
+    displayName
+    stream {
+      id
+      title
+      viewersCount
+      game { id name displayName }
+      freeformTags { name }
+    }
+  }
+  channel(name: $login) {
+    id
+    name
+    viewerDropCampaigns {
+      id
+      name
+      status
+      startAt
+      endAt
+      detailsURL
+      accountLinkURL
+      game { id name displayName boxArtURL(width: 144, height: 192) }
+      allow { isEnabled channels { id name displayName } }
+      timeBasedDrops {
+        id
+        name
+        startAt
+        endAt
+        requiredMinutesWatched
+        requiredSubs
+        preconditionDrops { id }
+        benefitEdges { benefit { id name imageAssetURL } }
+      }
+    }
+  }
+}`;
+
 export const CHANNEL_LIVE_AND_DROPS_QUERY = `query ChannelLiveAndDrops($login: String!) {
   user(login: $login) {
     id
@@ -688,12 +728,18 @@ export class TwitchHeadlessClient {
     login: string,
     token?: string | null,
   ): Promise<ChannelLiveAndCampaigns> {
-    const res = await this.gql(
-      CHANNEL_LIVE_AND_DROPS_QUERY,
-      { login: login.toLowerCase() },
-      token,
+    const vars = { login: login.toLowerCase() };
+    const useAuth = Boolean(token);
+    let res = await this.gql(
+      useAuth ? CHANNEL_LIVE_AND_DROPS_QUERY : CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY,
+      vars,
+      useAuth ? token : undefined,
     );
-    const data = res?.data ?? {};
+    let data = res?.data ?? {};
+    if (useAuth && data.channel?.viewerDropCampaigns == null && Array.isArray(res?.errors)) {
+      res = await this.gql(CHANNEL_LIVE_AND_DROPS_PUBLIC_QUERY, vars, undefined);
+      data = res?.data ?? {};
+    }
     const u = data.user;
     const rawCamps = Array.isArray(data.channel?.viewerDropCampaigns)
       ? data.channel.viewerDropCampaigns
